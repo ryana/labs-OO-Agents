@@ -45,7 +45,11 @@ the user-facing response.
 
 With `image_target`, the lead initially sees numbered references. Switchyard
 offers `attach_image` for direct inspection and `forward_image` for sending
-selected images to the image specialist. The image specialist can only return
+selected images to the image specialist. Supply explicit `image_ids` for
+images displayed by Python's `show()` or from earlier messages. Omitting
+the IDs selects only the current user's uploads. Both tools list the
+available IDs and require a selection when there are no current uploads.
+The image specialist can only return
 a handback. Ordinary delegation keeps images masked, even when both roles use
 the same model. Omit `image_target` to send images directly as usual.
 

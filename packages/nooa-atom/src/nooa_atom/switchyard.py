@@ -188,7 +188,23 @@ class RoutingTurn:
         extra = [_Function(delegate)]
         if images:
             self.image_target = step.outcome.metadata.evidence["image_target"]
-            extra.extend(_Function(t) for t in images.tools())
+            self.default_ids = self._current_ids()
+            for definition in images.tools():
+                tool = _Function(definition)
+                selection = tool.parameters["properties"]["image_ids"]
+                selection["items"]["enum"] = list(self.parts)
+                if self.default_ids:
+                    selection["description"] = (
+                        "Omit only for the current user's uploads ("
+                        + ", ".join(self.default_ids)
+                        + "). Supply explicit IDs for Python output or earlier images."
+                    )
+                else:
+                    tool.parameters["required"] = ["image_ids"]
+                    selection["description"] = (
+                        "Select one or more IDs from the numbered images, including Python output."
+                    )
+                extra.append(tool)
         self.offered = {t.name for t in extra}
         # Delegation prepends one system instruction. Preserve NOOA's exact
         # messages instead of round-tripping the rest through another codec.
@@ -197,7 +213,16 @@ class RoutingTurn:
     async def execute(self, call, args, agent) -> ToolResult:
         try:
             if call.name in {"forward_image", "attach_image"} and "image_ids" not in args:
-                args = {**args, "image_ids": self._current_ids()}
+                if not self.default_ids:
+                    return ToolResult(
+                        tool_call_id=call.id,
+                        result_status=ResultStatus.ERROR,
+                        content=(
+                            f"{call.name} requires image_ids. Retry with a list of selected IDs "
+                            f"from {', '.join(self.parts)}."
+                        ),
+                    )
+                args = {**args, "image_ids": self.default_ids}
             if call.name == "attach_image":
                 ids = self.images.attach(args)
                 self.attached.update({key: self.parts[key] for key in ids})
@@ -232,9 +257,7 @@ class RoutingTurn:
             if remaining and part["image_url"]["url"] == remaining[-1]:
                 ids.append(key)
                 remaining.pop()
-        if remaining or not ids:
-            raise ValueError("Select image IDs explicitly for earlier messages")
-        return list(reversed(ids))
+        return [] if remaining else list(reversed(ids))
 
     async def _work(self, history, shell, *, target, assignment, inherit_trajectory=True):
         from switchyard.libsy.delegation import (

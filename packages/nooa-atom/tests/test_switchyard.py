@@ -68,7 +68,7 @@ def provider(monkeypatch, tmp_path, sessions_dir):
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
-    async def run(actions, *, shell=False, config=EXAMPLE):
+    async def run(actions, *, shell=False, config=EXAMPLE, uploads=True):
         team = Team(config, "team", shell=shell)
         script.extend(actions)
         registry = SessionRegistry(
@@ -85,7 +85,9 @@ def provider(monkeypatch, tmp_path, sessions_dir):
                     media=[
                         Image.from_bytes(PNG, media_type="image/png"),
                         Image.from_bytes(PNG + b"2", media_type="image/png"),
-                    ],
+                    ]
+                    if uploads
+                    else [],
                 ),
                 30,
             )
@@ -195,3 +197,71 @@ async def test_without_image_target_and_with_summary_only(provider, tmp_path):
     assert [t["function"]["name"] for t in worker["tools"]] == ["switchyard_handback"]
     receipt = json.loads(final["messages"][-1]["content"])
     assert receipt["summary"] == "missing files" and "trajectory" not in receipt
+
+
+SHOW = ("python_cell", {"code": f"show(Image.from_bytes({PNG!r}, media_type='image/png'))"})
+HAND_BACK = ("switchyard_handback", {"status": "completed", "summary": "vision result"})
+
+
+async def test_generated_images_require_ids_and_allow_retry(provider):
+    first, shown, failed, worker, returned, retry, inspected = [
+        body
+        for _, _, body in await provider(
+            [
+                SHOW,
+                ("forward_image", {"assignment": "Describe the picture"}),
+                ("forward_image", {"image_ids": ["img_1"]}),
+                HAND_BACK,
+                ("attach_image", {}),
+                ("attach_image", {"image_ids": ["img_1"]}),
+                FINISH,
+            ],
+            uploads=False,
+        )
+    ]
+    definitions = {t["function"]["name"]: t["function"]["parameters"] for t in shown["tools"]}
+    for name in ("forward_image", "attach_image"):
+        assert definitions[name]["required"] == ["image_ids"]
+        selection = definitions[name]["properties"]["image_ids"]
+        assert selection["items"]["enum"] == ["img_1"]
+        assert "Omit" not in selection["description"]
+    for call in (failed, retry):
+        message = call["messages"][-1]["content"]
+        assert "image_ids" in message and "img_1" in message
+    assert all(not _images(b) for b in (first, shown, failed, returned, retry))
+    assert (
+        _images(worker)
+        == _images(inspected)
+        == [Image.from_bytes(PNG, media_type="image/png").data_url]
+    )
+
+
+async def test_generated_image_does_not_replace_upload_default(provider):
+    first, shown, worker, returned, selected, final = [
+        body
+        for _, _, body in await provider(
+            [
+                (
+                    "python_cell",
+                    {"code": f"show(Image.from_bytes({PNG + b'3'!r}, media_type='image/png'))"},
+                ),
+                ("forward_image", {}),
+                HAND_BACK,
+                ("forward_image", {"image_ids": ["img_3"]}),
+                HAND_BACK,
+                FINISH,
+            ]
+        )
+    ]
+    schema = next(
+        t["function"]["parameters"]
+        for t in shown["tools"]
+        if t["function"]["name"] == "forward_image"
+    )
+    assert "image_ids" not in schema.get("required", [])
+    assert schema["properties"]["image_ids"]["items"]["enum"] == ["img_1", "img_2", "img_3"]
+    assert _images(worker) == [
+        Image.from_bytes(data, media_type="image/png").data_url for data in (PNG, PNG + b"2")
+    ]
+    assert _images(selected) == [Image.from_bytes(PNG + b"3", media_type="image/png").data_url]
+    assert all(not _images(b) for b in (first, shown, returned, final))
