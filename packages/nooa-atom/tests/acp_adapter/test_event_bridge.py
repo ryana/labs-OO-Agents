@@ -1027,6 +1027,28 @@ async def bridged(tmp_path):
     await agent.aclose()
 
 
+@pytest.mark.parametrize("level", ["silent", "concise", "verbose"])
+async def test_switchyard_activity_excludes_assignments_and_respects_verbosity(bridged, level):
+    agent, _session, client, bridge = bridged
+    bridge.set_verbosity(level)
+    for name, args in [
+        ("switchyard_delegate", {"target": "qwen", "assignment": "private details"}),
+        ("forward_image", {"assignment": "more details"}),
+        ("attach_image", {}),
+    ]:
+        agent.event_manager.add(ToolCallEvent(tool_call_id=name, name=name, arguments=args))
+    await bridge.flush()
+    thoughts = [
+        u.content.text.strip() for _, u in client.updates if isinstance(u, AgentThoughtChunk)
+    ]
+    expected = [
+        "Delegating to qwen.",
+        "Sending images to the vision specialist.",
+        "Inspecting images directly.",
+    ]
+    assert thoughts == ([] if level == "silent" else expected)
+
+
 async def test_title_changes_become_session_info_updates(bridged):
     _agent, session, client, bridge = bridged
     session.emit(TitleChangedUpdate(session_id="session-1", title="Fix the parser", user_set=False))

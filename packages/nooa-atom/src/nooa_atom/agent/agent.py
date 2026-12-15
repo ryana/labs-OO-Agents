@@ -74,6 +74,7 @@ with hidden:
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import TurnPolicy
+    from nooa_atom.switchyard import RoutingTurn, SwitchyardClient, active_turn
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -267,6 +268,12 @@ class AtomCodeAct(CodeActV2):
         # a nested generation (a child agent awaited inside a cell) cannot leave
         # its own context installed for the parent's later cells.
         tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
+        # A parent and child can share a client. Keep image selections and the
+        # pending delegation snapshot local to one CodeAct generation.
+        client = getattr(runtime.agent, "_llm", None)
+        if isinstance(client, SwitchyardClient):
+            turn = RoutingTurn(client, call.kwargs.get("notification", {}))
+            tokens.append((active_turn, active_turn.set(turn)))
         cwd = getattr(runtime.agent, "cwd", None)
         if cwd is not None:
             tokens.append((work_shell.default_cwd, work_shell.default_cwd.set(str(cwd))))
@@ -291,6 +298,18 @@ class AtomCodeAct(CodeActV2):
         ):
             runtime.agent._reflection_candidate = (result, call.id, call.task_tag)
         return result
+
+    async def _execute_recorded_tool_call(
+        self, tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+    ):
+        turn = active_turn.get()
+        if turn is not None and tool_call.name in turn.offered:
+            result = await turn.execute(tool_call, args, runtime.agent)
+            runtime.event_manager.update(tool_call_event_id, result=result)
+            return None
+        return await super()._execute_recorded_tool_call(
+            tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+        )
 
     def _extract_module_context(
         self, agent_module: types.ModuleType, agent: Any | None = None
@@ -388,6 +407,11 @@ class AtomCodeAct(CodeActV2):
 
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
+        if active_turn.get() is not None:
+            tool.description = tool.description.replace(
+                "This is your only provider tool: call it on every turn because",
+                "Use this tool or a Switchyard function on each turn because",
+            )
         tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
         return tool
 

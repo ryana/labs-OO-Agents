@@ -4,6 +4,8 @@
 
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import click.testing
 import pytest
@@ -36,6 +38,40 @@ def requested(monkeypatch):
 
 def _invoke(args, **kwargs):
     return click.testing.CliRunner().invoke(command, args, **kwargs)
+
+
+def test_switchyard_is_opt_in_and_needs_chat(served, monkeypatch, tmp_path):
+    config = tmp_path / "team.toml"
+    config.touch()
+    monkeypatch.setitem(sys.modules, "switchyard.libsy", None)
+    result = _invoke(["--switchyard", str(config)])
+    assert result.exit_code == 2 and "nemo-switchyard" in result.output
+    result = _invoke(["--switchyard", str(config), "--client-type", "responses"])
+    assert result.exit_code == 2 and "Chat Completions" in result.output
+    assert _invoke(["--switchyard-shell"]).exit_code == 2
+    assert not served
+    assert _invoke([]).exit_code == 0 and served["model"] == "m"
+
+
+async def test_switchyard_selects_a_named_route(served, requested, monkeypatch, tmp_path):
+    pytest.importorskip("switchyard.libsy.deferred_images")
+    example = Path(__file__).parents[2] / "examples" / "switchyard.toml"
+    config = tmp_path / "custom.toml"
+    config.write_text(example.read_text().replace("team", "coding"))
+    args = ["--switchyard", str(config), "--switchyard-route", "coding", "--switchyard-shell"]
+    monkeypatch.delenv("NVIDIA_INTERNAL_API_KEY", raising=False)
+    result = _invoke(args)
+    assert result.exit_code == 2 and "NVIDIA_INTERNAL_API_KEY" in result.output
+    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "test-key")
+    result = _invoke(args)
+    assert result.exit_code == 0, result.output
+    assert served["model"] == "switchyard:coding"
+    client = served["llm_factory"](None, tmp_path)
+    try:
+        assert client.team.shell and client.alias == served["model"]
+        assert served["llm_factory"]("other", tmp_path) == "other"
+    finally:
+        await client.aclose()
 
 
 def test_without_a_model_the_first_configured_one_is_used(monkeypatch, served, requested, tmp_path):

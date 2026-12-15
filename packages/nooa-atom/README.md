@@ -11,6 +11,47 @@ headless in-process host (`open_tree`). The Atom agent runs on that layer:
 `nooa_atom.agent:AtomAgent` is the agent spec a host passes in
 `SessionOptions.agent_spec`.
 
+## Run a Switchyard team
+
+Use [the example TOML](examples/switchyard.toml) to start Atom with GPT 6.1
+Terra on Inference Hub and a local Qwen 3.8 Flash Next server. Set
+`NVIDIA_INTERNAL_API_KEY` in the launch environment. Check the local server's
+`/v1/models` response and adjust the example's port and model ID if needed.
+The local server must support Chat Completions, tool calls and image input.
+
+From the repository root, run this command as your ACP server. It builds
+the optional Python bindings from [Switchyard PR #5](https://github.com/ryana/Switchyard/pull/5)
+at a fixed revision. The first build needs Rust 1.100.1 and Cargo.
+
+```bash
+uv run --with 'nemo-switchyard @ git+https://github.com/ryana/Switchyard.git@ad9e96ee221337cf16c7eb25f69c68591422f88e' \
+  nooa atom --switchyard packages/nooa-atom/examples/switchyard.toml --switchyard-shell
+```
+
+The file selects the providers that receive the visible conversation and
+tool history. Use a trusted file. Atom starts with `switchyard:team` even if
+`NOOA_MODEL` is set. Use `--switchyard-route NAME` to select another delegation
+route. Resume a team session with the same config and route. Atom uses the
+TOML's `openai_chat` clients, URLs, optional `api_key_env` and `extra_headers`,
+and target IDs directly. NOOA handles provider retries and timeouts.
+
+The lead can delegate frequently, review results and continue using its
+Python session. Ordinary delegates can run commands in Atom's workspace
+with `--switchyard-shell`. Omit that flag to give them only the handback tool.
+Each assignment allows up to 16 specialist calls. The lead gets a status,
+summary and, by default, the visible specialist turns in the tool result.
+Setting `inherit_trajectory=false` returns just the handback. The lead writes
+the user-facing response.
+
+With `image_target`, the lead initially sees numbered references. Switchyard
+offers `attach_image` for direct inspection and `forward_image` for sending
+selected images to the image specialist. The image specialist can only return
+a handback. Ordinary delegation keeps images masked, even when both roles use
+the same model. Omit `image_target` to send images directly as usual.
+
+To run the offline routing tests, use the same `uv run --with` prefix and
+replace `nooa atom ...` with `pytest packages/nooa-atom/tests/test_switchyard.py`.
+
 ## Opt-in benchmark runtime profile
 
 Normal Atom installs do not install the benchmark library bundle. The explicit

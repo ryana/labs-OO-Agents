@@ -805,6 +805,18 @@ class ACPEventBridge:
             )
 
     def _on_tool_call(self, event: EventBase, source: str | None) -> None:
+        if isinstance(event, ToolCallEvent) and event.result is None:
+            if event.name == "switchyard_delegate":
+                self._activity_text(
+                    f"Delegating to {event.arguments.get('target', 'a specialist')}."
+                )
+                return
+            if event.name == "forward_image":
+                self._activity_text("Sending images to the vision specialist.")
+                return
+            if event.name == "attach_image":
+                self._activity_text("Inspecting images directly.")
+                return
         if (
             not isinstance(event, ToolCallEvent)
             or event.name not in {"execute_python", "python_cell"}
