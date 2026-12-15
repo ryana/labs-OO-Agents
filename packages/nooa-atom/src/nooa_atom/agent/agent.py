@@ -270,7 +270,7 @@ class AtomCodeAct(CodeActV2):
         tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
         # A parent and child can share a client. Keep image selections and the
         # pending delegation snapshot local to one CodeAct generation.
-        client = getattr(runtime.agent, "_llm", None)
+        client = getattr(runtime.agent, "llm", None)
         if isinstance(client, SwitchyardClient):
             turn = RoutingTurn(client, call.kwargs.get("notification", {}))
             tokens.append((active_turn, active_turn.set(turn)))
