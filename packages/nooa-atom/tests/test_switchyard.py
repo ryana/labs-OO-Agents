@@ -16,6 +16,7 @@ from nooa_atom.session.store import SessionStore
 from nooa_atom.switchyard import Team
 
 from nooa.media import Image
+from nooa.tracing import exporters
 
 pytest.importorskip("switchyard.libsy.deferred_images")
 
@@ -89,6 +90,7 @@ def provider(monkeypatch, tmp_path, sessions_dir):
             agent_factory=create_session_agent,
             llm_factory=lambda alias, workspace: team.client(),
         )
+        journal = exporters.journal_file(tmp_path / "journal", strict=True)
         try:
             root = await registry.create(SessionOptions(workspace=tmp_path, agent_spec=ATOM_AGENT))
             assert root.info.model == "switchyard:team"
@@ -106,6 +108,7 @@ def provider(monkeypatch, tmp_path, sessions_dir):
             )
         finally:
             await registry.close_all()
+            journal.shutdown()
         assert not script
         lead_calls = sum(host != "127.0.0.1" for host, _, _ in calls)
         worker_calls = len(calls) - lead_calls
@@ -117,6 +120,21 @@ def provider(monkeypatch, tmp_path, sessions_dir):
         assert usage.last_input_tokens == 12  # workers don't change lead context size
         stored = SessionStore(sessions_dir).get(root.id).usage
         assert stored.own() == usage.own()
+        journal_calls = [
+            envelope["call"]
+            for path in (tmp_path / "journal").glob("*.nooa.jsonl")
+            for line in path.read_text().splitlines()
+            if (envelope := json.loads(line).get("nooaJournal", {})).get("type") == "call"
+        ]
+        assert len(journal_calls) == len(calls)
+        assert (
+            sum((record["usage"] or {}).get("input_tokens", 0) for record in journal_calls)
+            == usage.input_tokens
+        )
+        assert sum(record["usage"] is None for record in journal_calls) == usage.missing_usage_calls
+        assert {record["model"] for record in journal_calls} == {
+            "openai/" + body["model"] for _, _, body in calls
+        }
         records = SessionStore._read_rows(
             root.handle.path, event_types=frozenset({"SpecialistUsage"})
         )

@@ -261,7 +261,7 @@ def ensure_session(session_id: str):
                     {**resource, "resource": {**resource.get("resource", {}), "attributes": attrs}}
                 )
             journal = record.get("nooaJournal")
-            if journal and journal.get("type") != "manifest":
+            if journal and journal.get("type") not in ("manifest", "call_start"):
                 if journal.get("session_id") != session_id:
                     raise SourceConflictError("Source returned a mismatched journal identity")
                 if journal["type"] not in ("blocks", "call"):

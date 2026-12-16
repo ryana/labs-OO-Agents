@@ -30,6 +30,7 @@ from nooa.llm_types import (
     ToolCall,
 )
 from nooa.snapshot import cut, render_output
+from nooa.tracing._journal_api import journal_llm_attempt, strict_journal_enabled
 from nooa.unifiedllm.cache_policy import (
     add_session_affinity_header,
     apply_cache_policy,
@@ -2355,6 +2356,14 @@ def _collect_sync(raw: Any) -> "litellm.ModelResponse":
             raise ValueError("stream_chunk_builder returned None for empty stream")
         if not isinstance(result, litellm.ModelResponse):
             raise TypeError(f"Expected ModelResponse, got {type(result)}")
+        # stream_chunk_builder may estimate tokens when no provider chunk has
+        # usage. Estimates must not masquerade as reported accounting.
+        if not any(
+            (usage := LLMUsage.from_provider(getattr(chunk, "usage", None))) is not None
+            and (usage.input_tokens or usage.output_tokens or usage.total_tokens)
+            for chunk in chunks
+        ):
+            result.usage = None
         return result
     if not isinstance(raw, litellm.ModelResponse):
         raise TypeError(f"Expected ModelResponse, got {type(raw)}")
@@ -2381,6 +2390,14 @@ async def _collect_async(raw: Any) -> "litellm.ModelResponse":
             raise ValueError("stream_chunk_builder returned None for empty stream")
         if not isinstance(result, litellm.ModelResponse):
             raise TypeError(f"Expected ModelResponse, got {type(result)}")
+        # stream_chunk_builder may estimate tokens when no provider chunk has
+        # usage. Estimates must not masquerade as reported accounting.
+        if not any(
+            (usage := LLMUsage.from_provider(getattr(chunk, "usage", None))) is not None
+            and (usage.input_tokens or usage.output_tokens or usage.total_tokens)
+            for chunk in chunks
+        ):
+            result.usage = None
         return result
     if not isinstance(raw, litellm.ModelResponse):
         raise TypeError(f"Expected ModelResponse, got {type(raw)}")
@@ -2591,6 +2608,19 @@ def _extract_usage(raw_response: Any) -> LLMUsage | None:
         logger.warning("Ignoring malformed LiteLLM response_cost metadata: %r", response_cost)
         return usage
     return usage.model_copy(update={"cost_usd": float(response_cost)})
+
+
+def _accounting_retry_settings(api_params):
+    if not strict_journal_enabled():
+        return
+    if any(api_params.get(key, 0) for key in ("max_retries", "num_retries")):
+        raise ValueError(
+            "Usage accounting requires SDK retries disabled; configure NOOA RetryConfig instead"
+        )
+    api_params["max_retries"] = 0
+    api_params["metadata"] = {**(api_params.get("metadata") or {}), "nooa_journal_managed": True}
+    if "client" in api_params:
+        api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
 
 def _extract_reasoning_and_usage(raw_response: Any) -> tuple[str | None, LLMUsage | None]:
@@ -3295,10 +3325,15 @@ class CompletionClient(UnifiedLLM):
                 api_params["client"] = http_client
 
         def _make_call():
-            with self._native_output_request_scope(
-                api_params, output_model, native_output, is_async=False
-            ):
-                raw_response = _collect_sync(litellm.completion(**api_params))
+            _accounting_retry_settings(api_params)
+            with journal_llm_attempt(
+                model=effective_model, messages=api_params["messages"]
+            ) as attempt:
+                with self._native_output_request_scope(
+                    api_params, output_model, native_output, is_async=False
+                ):
+                    raw_response = _collect_sync(litellm.completion(**api_params))
+                attempt.record(raw_response)
             reasoning, _ = _extract_reasoning_and_usage(raw_response)
             text_content = raw_response.choices[0].message.content or ""  # type: ignore[union-attr]
 
@@ -3430,10 +3465,16 @@ class CompletionClient(UnifiedLLM):
 
         async def _make_call():
             async def provider_call():
-                with self._native_output_request_scope(
-                    api_params, output_model, native_output, is_async=True
-                ):
-                    return await _collect_async(await litellm.acompletion(**api_params))
+                _accounting_retry_settings(api_params)
+                with journal_llm_attempt(
+                    model=effective_model, messages=api_params["messages"]
+                ) as attempt:
+                    with self._native_output_request_scope(
+                        api_params, output_model, native_output, is_async=True
+                    ):
+                        response = await _collect_async(await litellm.acompletion(**api_params))
+                    attempt.record(response)
+                    return response
 
             raw_response = await _run_async_provider_call(
                 provider_call,
@@ -3735,7 +3776,13 @@ class ResponsesClient(UnifiedLLM):
             api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
         def _make_call():
-            return cast("litellm.ResponsesAPIResponse", litellm.responses(**api_params))
+            _accounting_retry_settings(api_params)
+            with journal_llm_attempt(
+                model=effective_model, messages=api_params["input"]
+            ) as attempt:
+                response = cast("litellm.ResponsesAPIResponse", litellm.responses(**api_params))
+                attempt.record(response)
+                return response
 
         # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
@@ -3833,7 +3880,15 @@ class ResponsesClient(UnifiedLLM):
 
         async def _make_call():
             async def call_provider():
-                return cast("litellm.ResponsesAPIResponse", await litellm.aresponses(**api_params))
+                _accounting_retry_settings(api_params)
+                with journal_llm_attempt(
+                    model=effective_model, messages=api_params["input"]
+                ) as attempt:
+                    response = cast(
+                        "litellm.ResponsesAPIResponse", await litellm.aresponses(**api_params)
+                    )
+                    attempt.record(response)
+                    return response
 
             return await _run_async_provider_call(
                 call_provider,

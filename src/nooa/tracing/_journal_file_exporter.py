@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +39,9 @@ JOURNAL_VERSION = 1
 class JournalFileWriter:
     """Thread-safe writer shared by the span exporter and LiteLLM callback."""
 
-    def __init__(self, trace_dir: str | Path) -> None:
+    def __init__(self, trace_dir: str | Path, *, strict: bool = False) -> None:
+        self.strict = strict
+        self.created_at = time.time()
         self.trace_dir = Path(trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -72,6 +76,23 @@ class JournalFileWriter:
                 self._initialized_files.add(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+                if self.strict:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+
+    def append_call_start(self, session_id: str, call: dict[str, Any]) -> None:
+        self.append(
+            session_id,
+            {
+                JOURNAL_ENVELOPE_KEY: {
+                    "format": JOURNAL_FORMAT,
+                    "version": JOURNAL_VERSION,
+                    "type": "call_start",
+                    "session_id": session_id,
+                    "call": call,
+                }
+            },
+        )
 
     def append_blocks(self, session_id: str, blocks: list[dict[str, str]]) -> None:
         if blocks:
@@ -110,9 +131,10 @@ class JournalFileExporter(SpanExporter):
     _LLM_MESSAGE_PREFIXES = ("llm.input_messages.", "llm.output_messages.")
     _LLM_VALUE_KEYS = ("input.value", "output.value")
 
-    def __init__(self, trace_dir: str | Path) -> None:
+    def __init__(self, trace_dir: str | Path, *, strict: bool = False) -> None:
+        self.strict = strict
         self.trace_dir = Path(trace_dir)
-        self._writer = JournalFileWriter(trace_dir)
+        self._writer = JournalFileWriter(trace_dir, strict=strict)
         self._callback = self._install_callback()
 
     def _install_callback(self) -> FileMessageJournalCallback:

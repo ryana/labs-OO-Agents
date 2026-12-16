@@ -43,7 +43,7 @@ def jsonl(trace_dir: str | Path | None = None) -> SpanExporter:
     return OtlpJsonFileExporter(trace_dir)
 
 
-def journal_file(trace_dir: str | Path | None = None) -> SpanExporter:
+def journal_file(trace_dir: str | Path | None = None, *, strict: bool = False) -> SpanExporter:
     """Portable file exporter using NOOA's content-addressed message journal.
 
     Writes ``<session_id>.nooa.jsonl`` with message-stripped standard OTLP span
@@ -51,12 +51,16 @@ def journal_file(trace_dir: str | Path | None = None) -> SpanExporter:
     by ``nooa import-traces`` and ``nooa import-harbor`` and reconstructs full
     OpenInference messages in the viewer.  This exporter is opt-in and does not
     alter the behavior of :func:`jsonl` or the default live viewer exporter.
+
+    ``strict=True`` enables synchronous provider-attempt journaling in NOOA's
+    clients. Starts and finishes are fsynced, and persistence errors propagate.
+    Configure retries through NOOA RetryConfig, not opaque SDK retries.
     """
     from nooa.tracing._journal_file_exporter import JournalFileExporter
 
     if trace_dir is None:
         trace_dir = _auto_detect_trace_dir()
-    return JournalFileExporter(trace_dir)
+    return JournalFileExporter(trace_dir, strict=strict)
 
 
 def otlp(

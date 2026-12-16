@@ -60,8 +60,20 @@ without inserting specialist responses into the lead's conversation. Session
 and ACP totals include these calls; workers do not change the lead's context
 size. `missing_usage_calls` counts responses with absent or all-zero provider usage, and has an
 `attributed_missing_usage_calls` counterpart for child sessions. These counters
-cover returned responses; billing reconciliation for failed HTTP attempts needs
-an inference gateway or provider records.
+cover returned responses; billing reconciliation still needs provider records.
+
+For per-model export, configure the existing message journal with
+`enable_tracing(exporters=[exporters.journal_file(path, strict=True)])`.
+Strict file journals persist a `call_start` before dispatch and a normalized
+`call` record before parsing, including attempts that NOOA retries. This uses
+the same journal as the viewer and custom clients; there is no inference proxy
+or OpenAI wire-format requirement. Missing usage remains unknown. Strict
+journaling disables SDK retries; use NOOA's `RetryConfig` so attempts are visible.
+Custom transports use `nooa.tracing.journal_llm_attempt(model=..., messages=...)`
+and `attempt.record(raw_response)` around each provider attempt. The existing
+`journal_llm_call` remains available for finished calls, but finished-only
+records cannot establish completeness after an interruption. Costs are estimates
+when reported, and require provider records for billing reconciliation.
 
 To run the offline routing tests, use the same `uv run --with` prefix and
 replace `nooa atom ...` with `pytest packages/nooa-atom/tests/test_switchyard.py`.
