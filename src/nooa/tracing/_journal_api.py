@@ -350,9 +350,44 @@ def _usage_fields(response: Any) -> dict[str, Any]:
     from nooa.llm_types import LLMUsage
 
     raw = getattr(response, "usage", None)
+    if hasattr(raw, "model_dump"):
+        raw = raw.model_dump(exclude_unset=True)
+
+    def field(name: str) -> Any:
+        return raw.get(name) if isinstance(raw, Mapping) else getattr(raw, name, None)
+
+    inputs = next(
+        (
+            field(name)
+            for name in ("input_tokens", "prompt_tokens", "promptTokenCount")
+            if field(name) is not None
+        ),
+        None,
+    )
+    outputs = next(
+        (
+            field(name)
+            for name in ("output_tokens", "completion_tokens", "candidatesTokenCount")
+            if field(name) is not None
+        ),
+        None,
+    )
     usage = LLMUsage.from_provider(raw)
-    if usage is not None and not (usage.input_tokens or usage.output_tokens or usage.total_tokens):
-        usage = None  # LiteLLM synthesizes zero usage when providers omit it.
+    if usage is not None and (
+        type(inputs) is not int
+        or type(outputs) is not int
+        or min(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.reasoning_tokens,
+        )
+        < 0
+        or usage.cached_input_tokens > usage.input_tokens
+        or not (usage.input_tokens or usage.output_tokens or usage.total_tokens)
+    ):
+        usage = None  # Missing fields and synthesized zero usage remain unknown.
     hidden = getattr(response, "_hidden_params", None)
     cost = hidden.get("response_cost") if isinstance(hidden, Mapping) else None
     if hasattr(raw, "model_dump"):

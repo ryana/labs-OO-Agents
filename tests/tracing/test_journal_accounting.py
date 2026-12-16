@@ -401,3 +401,22 @@ def test_attempt_start_is_accepted_by_trace_importer():
     from nooa_cli.commands._otlp_helpers import post_journal_record
 
     assert post_journal_record("http://unused.invalid", {"type": "call_start"}, "run")
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"input_tokens": 100},
+        {"output_tokens": 7},
+        {"input_tokens": -1, "output_tokens": 7},
+        {"input_tokens": 1, "output_tokens": 7, "cached_input_tokens": 2},
+    ],
+)
+def test_partial_or_invalid_usage_remains_unknown(journal, usage):
+    from nooa.tracing import journal_llm_attempt
+
+    events = []
+    with journal(events.append):
+        with journal_llm_attempt(model="custom/native", messages=[]) as attempt:
+            attempt.record(SimpleNamespace(usage=usage))
+    assert events[-1].usage is None
