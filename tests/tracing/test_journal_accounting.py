@@ -90,14 +90,17 @@ def responses():
     )
 
 
-def assert_pair(events, model):
+def assert_pair(events, model, *, expect_unknown_cost=True):
     assert [e.event for e in events] == ["start", "finish"]
     assert events[0].request_id == events[1].request_id
     assert events[1].model == model
     assert events[1].usage.input_tokens == 100
     assert events[1].usage.cached_input_tokens == 60
     assert events[1].usage.output_tokens == 7
-    assert events[1].cost_usd is None
+    if expect_unknown_cost:
+        assert events[1].cost_usd is None
+    elif events[1].cost_usd is not None:
+        assert events[1].cost_usd >= 0
     assert "private prompt" not in repr(events)
 
 
@@ -420,3 +423,70 @@ def test_partial_or_invalid_usage_remains_unknown(journal, usage):
         with journal_llm_attempt(model="custom/native", messages=[]) as attempt:
             attempt.record(SimpleNamespace(usage=usage))
     assert events[-1].usage is None
+
+
+@pytest.mark.parametrize(
+    ("model", "path", "response"),
+    [
+        (
+            "anthropic/claude-sonnet-4-5",
+            "/v1/messages",
+            {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 60,
+                    "cache_creation_input_tokens": 30,
+                },
+            },
+        ),
+        (
+            "gemini/gemini-2.5-pro",
+            "/models/gemini-2.5-pro:generateContent",
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP",
+                        "index": 0,
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 5,
+                    "thoughtsTokenCount": 2,
+                    "cachedContentTokenCount": 60,
+                    "totalTokenCount": 107,
+                },
+                "modelVersion": "gemini-2.5-pro",
+            },
+        ),
+    ],
+)
+async def test_native_http_endpoints_are_preserved(monkeypatch, journal, model, path, response):
+    import httpx
+
+    requests, events = [], []
+
+    async def send(client, request, **kwargs):
+        requests.append((request.url.host, request.url.path))
+        return httpx.Response(200, request=request, json=response)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = CompletionClient(
+        model, api_base="https://native.invalid", api_key="test", retry_config=NO_RETRY
+    )
+    try:
+        with journal(events.append):
+            await client.acall(MESSAGES)
+    finally:
+        await client.aclose()
+    assert requests == [("native.invalid", path)]
+    assert_pair(events, model, expect_unknown_cost=False)
