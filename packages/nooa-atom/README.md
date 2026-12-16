@@ -21,10 +21,10 @@ The local server must support Chat Completions, tool calls and image input.
 
 From the repository root, run this command as your ACP server. It builds
 the optional Python bindings from [Switchyard PR #5](https://github.com/ryana/Switchyard/pull/5)
-at a fixed revision. The first build needs Rust 1.100.1 and Cargo.
+at the revision pinned in [requirements-switchyard.txt](requirements-switchyard.txt). The first build needs Rust 1.100.1 and Cargo.
 
 ```bash
-uv run --with 'nemo-switchyard @ git+https://github.com/ryana/Switchyard.git@ad9e96ee221337cf16c7eb25f69c68591422f88e' \
+uv run --with-requirements packages/nooa-atom/requirements-switchyard.txt \
   nooa atom --switchyard packages/nooa-atom/examples/switchyard.toml --switchyard-shell
 ```
 
@@ -75,7 +75,7 @@ and `attempt.record(raw_response)` around each provider attempt. The existing
 records cannot establish completeness after an interruption. Costs are estimates
 when reported, and require provider records for billing reconciliation.
 
-To run the offline routing tests, use the same `uv run --with` prefix and
+To run the offline routing tests, use the same `uv run --with-requirements` prefix and
 replace `nooa atom ...` with `pytest packages/nooa-atom/tests/test_switchyard.py`.
 
 ## Opt-in benchmark runtime profile
