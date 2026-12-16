@@ -490,3 +490,22 @@ async def test_native_http_endpoints_are_preserved(monkeypatch, journal, model, 
         await client.aclose()
     assert requests == [("native.invalid", path)]
     assert_pair(events, model, expect_unknown_cost=False)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"fallbacks": ["openai/other-model"]},
+        {"context_window_fallback_dict": {"openai/test": "openai/other-model"}},
+    ],
+)
+def test_opaque_sdk_model_fallback_is_rejected(monkeypatch, journal, setting):
+    calls = []
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: calls.append(kwargs))
+    client = CompletionClient("openai/test", retry_config=NO_RETRY, **setting)
+    try:
+        with journal(lambda event: None), pytest.raises(ValueError, match="fallbacks disabled"):
+            client.call(MESSAGES)
+    finally:
+        client.close()
+    assert not calls

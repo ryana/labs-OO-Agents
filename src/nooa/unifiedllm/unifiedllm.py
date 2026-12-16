@@ -2617,6 +2617,8 @@ def _accounting_retry_settings(api_params):
         raise ValueError(
             "Usage accounting requires SDK retries disabled; configure NOOA RetryConfig instead"
         )
+    if any(api_params.get(key) for key in ("fallbacks", "context_window_fallback_dict")):
+        raise ValueError("Strict usage accounting requires SDK fallbacks disabled")
     api_params["max_retries"] = 0
     api_params["metadata"] = {**(api_params.get("metadata") or {}), "nooa_journal_managed": True}
     if "client" in api_params:
