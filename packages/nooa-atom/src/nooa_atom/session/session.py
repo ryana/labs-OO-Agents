@@ -48,6 +48,7 @@ from nooa_atom.session.events import (
     ItemDiscarded,
     ItemRequeued,
     ItemWithdrawn,
+    SpecialistUsage,
     TurnEnded,
     TurnStarted,
     UsageAttributed,
@@ -1576,14 +1577,22 @@ class Session:
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
 
-    def _count_usage(self, response: LLMResponse) -> None:
+    def _count_usage(
+        self, response: LLMResponse | SpecialistUsage, *, update_context: bool = True
+    ) -> None:
         usage = response.usage
-        if usage is None:
-            return
         totals = self.info.usage
-        for name in USAGE_FIELDS:
-            setattr(totals, name, getattr(totals, name) + (getattr(usage, name, 0) or 0))
-        totals.last_input_tokens = usage.input_tokens or 0
+        if usage is None:
+            totals.missing_usage_calls += 1
+        else:
+            for name in USAGE_FIELDS:
+                setattr(totals, name, getattr(totals, name) + (getattr(usage, name, 0) or 0))
+            # LiteLLM can synthesize an all-zero usage object when the provider
+            # omitted usage. Such a response is not evidence of zero inference.
+            if not (usage.input_tokens or usage.output_tokens or usage.total_tokens):
+                totals.missing_usage_calls += 1
+            elif update_context:
+                totals.last_input_tokens = usage.input_tokens or 0
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
 
@@ -1613,6 +1622,8 @@ class Session:
             self._emit(AgentEventUpdate(session_id=self.id, event=event))
         if event.event_role is Role.RUNTIME_EVENT:
             return
+        if isinstance(event, SpecialistUsage):
+            self._count_usage(event, update_context=False)
         if isinstance(event, LLMResponse):
             self._count_usage(event)
         if isinstance(event, AgentMessage):

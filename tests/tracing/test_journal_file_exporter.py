@@ -158,6 +158,8 @@ def test_journal_file_records_failed_call_input(tmp_path: Path):
             "input_skeleton": payload.skeleton,
             "output_messages": [],
             "tokens": None,
+            "usage": None,
+            "cost_usd": None,
             "span_id": span_id,
         }
     ]

@@ -546,6 +546,10 @@ class MessageJournalCallback(CustomLogger):
             set_journal_payload,
         )
 
+        if (kwargs.get("litellm_params", {}).get("metadata", {}) or {}).get(
+            "nooa_journal_managed"
+        ) or (kwargs.get("metadata", {}) or {}).get("nooa_journal_managed"):
+            return
         session_id = self._session()
         call_id = kwargs.get("litellm_call_id", "")
 
@@ -567,6 +571,10 @@ class MessageJournalCallback(CustomLogger):
     def log_success_event(
         self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any
     ) -> None:
+        if (kwargs.get("litellm_params", {}).get("metadata", {}) or {}).get(
+            "nooa_journal_managed"
+        ) or (kwargs.get("metadata", {}) or {}).get("nooa_journal_managed"):
+            return
         session_id = self._session()
         call_id = kwargs.get("litellm_call_id", "")
         with self._lock:
@@ -596,18 +604,7 @@ class MessageJournalCallback(CustomLogger):
         if output_blocks:
             self._send_new_blocks(session_id, output_blocks)
 
-        usage = getattr(response_obj, "usage", None)
-        tokens: dict[str, int] | None = None
-        if usage:
-            tokens = {
-                "prompt": getattr(usage, "prompt_tokens", 0) or 0,
-                "completion": getattr(usage, "completion_tokens", 0) or 0,
-            }
-            details = getattr(usage, "prompt_tokens_details", None)
-            if details:
-                cached = getattr(details, "cached_tokens", 0) or 0
-                if cached:
-                    tokens["cached"] = cached
+        from nooa.tracing._journal_api import _tokens, _usage_fields
 
         record: dict = {
             "call_id": call_id,
@@ -617,10 +614,14 @@ class MessageJournalCallback(CustomLogger):
             "ts_end": _to_ts(end_time),
             "input_skeleton": input_skeleton,
             "output_messages": output_messages,
-            "tokens": tokens,
+            "tokens": _tokens(response_obj),
+            **_usage_fields(response_obj),
         }
         if span_id:
             record["span_id"] = span_id
+        self._send_automatic_call(session_id, record)
+
+    def _send_automatic_call(self, session_id: str, record: dict) -> None:
         self._send_call(session_id, record)
 
     def _send_call(self, session_id: str, record: dict) -> None:
@@ -634,6 +635,10 @@ class MessageJournalCallback(CustomLogger):
         self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any
     ) -> None:
         del response_obj
+        if (kwargs.get("litellm_params", {}).get("metadata", {}) or {}).get(
+            "nooa_journal_managed"
+        ) or (kwargs.get("metadata", {}) or {}).get("nooa_journal_managed"):
+            return
         session_id = self._session()
         call_id = kwargs.get("litellm_call_id", "")
         with self._lock:
@@ -660,10 +665,12 @@ class MessageJournalCallback(CustomLogger):
             "input_skeleton": input_skeleton,
             "output_messages": [],
             "tokens": None,
+            "usage": None,
+            "cost_usd": None,
         }
         if span_id:
             record["span_id"] = span_id
-        self._send_call(session_id, record)
+        self._send_automatic_call(session_id, record)
 
     # ------------------------------------------------------------------
     # Async hooks — delegate to sync; ContextVar propagates correctly
@@ -731,6 +738,14 @@ class FileMessageJournalCallback(MessageJournalCallback):
                 # serialization failure must remain retryable on the next call.
                 writer.append_blocks(session_id, new_entries)
                 sent.update(entry["hash"] for entry in new_entries)
+
+    def _send_automatic_call(self, session_id: str, record: dict) -> None:
+        with self._lock:
+            writers = list(self._writers)
+        for writer in writers:
+            if writer.strict and record["ts_start"] < writer.created_at:
+                continue  # A delayed LiteLLM callback from before this export.
+            writer.append_call(session_id, record)
 
     def _send_call(self, session_id: str, record: dict) -> None:
         with self._lock:

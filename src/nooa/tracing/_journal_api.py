@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -43,6 +44,7 @@ def journal_llm_call(
     span_id: str | None = None,
     extra: Mapping[str, Any] | None = None,
     use_rendered_context: bool = True,
+    strict: bool = False,
 ) -> None:
     """Record one finished LLM call in every installed message-journal sink.
 
@@ -75,12 +77,14 @@ def journal_llm_call(
             instead of normalizing ``messages``; falls back to ``messages``
             when none is pending.
 
-    Best effort: never raises (failures are logged at debug level) and does
-    nothing when no journal exporter is installed.
+    By default this is best effort and does nothing without an exporter.
+    ``strict=True`` propagates sink failures and requires an installed exporter.
     """
     try:
         sinks = _installed_sinks()
         if not sinks:
+            if strict:
+                raise RuntimeError("No journal sinks installed")
             return
         _record(
             sinks,
@@ -95,8 +99,11 @@ def journal_llm_call(
             span_id=span_id,
             extra=extra,
             use_rendered_context=use_rendered_context,
+            strict=strict,
         )
     except Exception as exc:
+        if strict:
+            raise
         log.debug("journal_llm_call failed: %s", exc, exc_info=True)
 
 
@@ -138,6 +145,7 @@ def _record(
     span_id: str | None,
     extra: Mapping[str, Any] | None,
     use_rendered_context: bool,
+    strict: bool = False,
 ) -> None:
     from nooa.tracing._context_sideband import get_journal_payload, set_journal_payload
     from nooa.tracing._litellm_journal import _to_ts
@@ -181,6 +189,7 @@ def _record(
         "input_skeleton": input_skeleton,
         "output_messages": output_messages,
         "tokens": _tokens(response),
+        **_usage_fields(response),
     }
     span = span_id or _llm_span_id(
         model=record["model"],
@@ -202,6 +211,8 @@ def _record(
             sink._send_new_blocks(session, blocks)
             sink._send_call(session, record)
         except Exception as exc:
+            if strict:
+                raise
             log.debug("journal_llm_call: sink %r failed: %s", sink, exc, exc_info=True)
 
 
@@ -332,3 +343,130 @@ def _tokens(response: Any) -> dict[str, int] | None:
     if usage.cached_input_tokens:
         tokens["cached"] = usage.cached_input_tokens
     return tokens
+
+
+def _usage_fields(response: Any) -> dict[str, Any]:
+    """Normalize provider usage without treating absent data or prices as zero."""
+    from nooa.llm_types import LLMUsage
+
+    raw = getattr(response, "usage", None)
+    if hasattr(raw, "model_dump"):
+        raw = raw.model_dump(exclude_unset=True)
+
+    def field(name: str) -> Any:
+        return raw.get(name) if isinstance(raw, Mapping) else getattr(raw, name, None)
+
+    inputs = next(
+        (
+            field(name)
+            for name in ("input_tokens", "prompt_tokens", "promptTokenCount")
+            if field(name) is not None
+        ),
+        None,
+    )
+    outputs = next(
+        (
+            field(name)
+            for name in ("output_tokens", "completion_tokens", "candidatesTokenCount")
+            if field(name) is not None
+        ),
+        None,
+    )
+    usage = LLMUsage.from_provider(raw)
+    if usage is not None and (
+        type(inputs) is not int
+        or type(outputs) is not int
+        or min(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.reasoning_tokens,
+        )
+        < 0
+        or usage.cached_input_tokens > usage.input_tokens
+        or not (usage.input_tokens or usage.output_tokens or usage.total_tokens)
+    ):
+        usage = None  # Missing fields and synthesized zero usage remain unknown.
+    hidden = getattr(response, "_hidden_params", None)
+    cost = hidden.get("response_cost") if isinstance(hidden, Mapping) else None
+    if hasattr(raw, "model_dump"):
+        raw = raw.model_dump(exclude_unset=True)
+    if cost is None and isinstance(raw, Mapping):
+        cost = raw.get("cost_usd")
+    if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
+        cost = None
+    return {"usage": usage.model_dump() if usage else None, "cost_usd": cost}
+
+
+def _file_writers(sinks: Sequence[Any]) -> list[Any]:
+    writers = []
+    for sink in sinks:
+        if hasattr(sink, "_writers"):
+            with sink._lock:
+                writers.extend(sink._writers)
+    return writers
+
+
+def strict_journal_enabled() -> bool:
+    return any(writer.strict for writer in _file_writers(_installed_sinks()))
+
+
+class _JournalAttempt:
+    response: Any = None
+
+    def record(self, response: Any) -> None:
+        self.response = response
+
+
+@contextlib.contextmanager
+def journal_llm_attempt(*, model: str, messages: Sequence[Any]):
+    """Journal a provider attempt synchronously, before parsing or retrying.
+
+    With a strict file exporter, persist a call_start before dispatch and the
+    existing call record on completion. Disk errors propagate. Custom transports
+    use this same API and pass their raw response to ``attempt.record(response)``.
+    No endpoint protocol is imposed. Without a strict exporter this is a no-op;
+    normal LiteLLM callbacks continue to journal calls as before.
+    """
+    attempt = _JournalAttempt()
+    if not strict_journal_enabled():
+        yield attempt
+        return
+    from nooa.tracing._session import get_session
+
+    call_id, started_at = f"journal-{uuid.uuid4().hex}", time.time()
+    session = get_session() or "unknown"
+    sinks = _installed_sinks()
+    for writer in _file_writers(sinks):
+        writer.append_call_start(
+            session,
+            {
+                "call_id": call_id,
+                "session_id": session,
+                "model": model,
+                "ts_start": started_at,
+            },
+        )
+    error = None
+    try:
+        yield attempt
+    except BaseException as exc:
+        error = type(exc).__name__
+        raise
+    finally:
+        _record(
+            sinks,
+            model=model,
+            messages=messages,
+            response=attempt.response,
+            session_id=session,
+            call_id=call_id,
+            started_at=started_at,
+            ended_at=time.time(),
+            latency_ms=None,
+            span_id=None,
+            extra={"error": error},
+            use_rendered_context=True,
+            strict=True,
+        )

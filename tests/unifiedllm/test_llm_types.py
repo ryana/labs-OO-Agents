@@ -34,11 +34,11 @@ from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage
                 "cache_creation_input_tokens": 15,
             },
             LLMUsage(
-                input_tokens=90,
+                input_tokens=165,
                 output_tokens=10,
                 cached_input_tokens=60,
                 cache_write_input_tokens=15,
-                total_tokens=100,
+                total_tokens=175,
             ),
         ),
     ],

@@ -1,0 +1,32 @@
+schema_version = 1
+
+[llm_clients.hub]
+format = "openai_chat"
+base_url = "https://inference-api.nvidia.com/v1"
+api_key_env = "NVIDIA_INTERNAL_API_KEY"
+
+[llm_clients.local]
+format = "openai_chat"
+base_url = "http://127.0.0.1:30000/v1"
+
+[targets.terra]
+id = "azure/openai/gpt-6.1-terra"
+llm_client = "hub"
+
+[targets.qwen]
+# Set this to the model ID served by your local /v1/models endpoint.
+id = "qwen3.8-flash-next-nvfp4"
+llm_client = "local"
+
+[routes.team]
+id = "team"
+type = "delegation"
+orchestrator_target = "terra"
+image_target = "qwen"
+
+[[routes.team.delegates]]
+target = "qwen"
+description = "Local coding assistant for investigation, implementation, tests, and review."
+when = "Delegate frequently. Give each independent task a concrete objective and acceptance criteria. Keep coordination, difficult decisions, and final review with the lead."
+reason = "Use local compute for as much of the work as practical."
+review = "material"

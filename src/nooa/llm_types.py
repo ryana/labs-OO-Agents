@@ -189,13 +189,29 @@ class LLMUsage(BaseModel):
 
         prompt_details = first(value, "prompt_tokens_details", "input_tokens_details")
         completion_details = first(value, "completion_tokens_details", "output_tokens_details")
-        input_tokens = int(first(value, "input_tokens", "prompt_tokens") or 0)
-        output_tokens = int(first(value, "output_tokens", "completion_tokens") or 0)
+        input_tokens = int(first(value, "input_tokens", "prompt_tokens", "promptTokenCount") or 0)
+        output_tokens = int(
+            first(value, "output_tokens", "completion_tokens", "candidatesTokenCount") or 0
+        )
+        # Native Anthropic input_tokens excludes cache reads and writes. LiteLLM's
+        # prompt_tokens and normalized LLMUsage already include them.
+        if get(value, "prompt_tokens") is None and get(value, "cached_input_tokens") is None:
+            input_tokens += int(get(value, "cache_read_input_tokens") or 0)
+            input_tokens += int(get(value, "cache_creation_input_tokens") or 0)
+        # Native Gemini reports thinking separately from candidate output.
+        if get(value, "candidatesTokenCount") is not None:
+            output_tokens += int(get(value, "thoughtsTokenCount") or 0)
         return cls(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=int(
-                first(value, "cached_input_tokens", "cached_tokens", "cache_read_input_tokens")
+                first(
+                    value,
+                    "cached_input_tokens",
+                    "cached_tokens",
+                    "cache_read_input_tokens",
+                    "cachedContentTokenCount",
+                )
                 or first(prompt_details, "cached_tokens", "cache_read_input_tokens")
                 or 0
             ),
@@ -210,11 +226,13 @@ class LLMUsage(BaseModel):
                 or 0
             ),
             reasoning_tokens=int(
-                first(value, "reasoning_tokens")
+                first(value, "reasoning_tokens", "thoughtsTokenCount")
                 or first(completion_details, "reasoning_tokens")
                 or 0
             ),
-            total_tokens=int(first(value, "total_tokens") or input_tokens + output_tokens),
+            total_tokens=int(
+                first(value, "total_tokens", "totalTokenCount") or input_tokens + output_tokens
+            ),
             cost_usd=float(first(value, "cost_usd", "cost") or 0.0),
         )
 

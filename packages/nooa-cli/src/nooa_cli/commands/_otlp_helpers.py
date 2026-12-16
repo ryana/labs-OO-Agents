@@ -305,7 +305,7 @@ def post_journal_record(endpoint: str, record: dict, session_id: str) -> bool:
     Manifest records are accepted as no-ops.
     """
     record_type = record.get("type")
-    if record_type == "manifest":
+    if record_type in ("manifest", "call_start"):
         return True
     if record_type == "blocks":
         payload = record.get("blocks")

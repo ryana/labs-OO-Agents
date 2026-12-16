@@ -11,6 +11,73 @@ headless in-process host (`open_tree`). The Atom agent runs on that layer:
 `nooa_atom.agent:AtomAgent` is the agent spec a host passes in
 `SessionOptions.agent_spec`.
 
+## Run a Switchyard team
+
+Use [the example TOML](examples/switchyard.toml) to start Atom with GPT 6.1
+Terra on Inference Hub and a local Qwen 3.8 Flash Next server. Set
+`NVIDIA_INTERNAL_API_KEY` in the launch environment. Check the local server's
+`/v1/models` response and adjust the example's port and model ID if needed.
+The local server must support Chat Completions, tool calls and image input.
+
+From the repository root, run this command as your ACP server. It builds
+the optional Python bindings from [Switchyard PR #5](https://github.com/ryana/Switchyard/pull/5)
+at the revision pinned in [requirements-switchyard.txt](requirements-switchyard.txt). The first build needs Rust 1.100.1 and Cargo.
+
+```bash
+uv run --with-requirements packages/nooa-atom/requirements-switchyard.txt \
+  nooa atom --switchyard packages/nooa-atom/examples/switchyard.toml --switchyard-shell
+```
+
+The file selects the providers that receive the visible conversation and
+tool history. Use a trusted file. Atom starts with `switchyard:team` even if
+`NOOA_MODEL` is set. Use `--switchyard-route NAME` to select another delegation
+route. Resume a team session with the same config and route. Atom uses the
+TOML's `openai_chat` clients, URLs, optional `api_key_env` and `extra_headers`,
+and target IDs directly. NOOA handles provider retries and timeouts.
+
+The lead can delegate frequently, review results and continue using its
+Python session. Ordinary delegates can run commands in Atom's workspace
+with `--switchyard-shell`. Omit that flag to give them only the handback tool.
+Each assignment allows up to 16 specialist calls. The lead gets a status,
+summary and, by default, the visible specialist turns in the tool result.
+Setting `inherit_trajectory=false` returns just the handback. The lead writes
+the user-facing response.
+
+With `image_target`, the lead initially sees numbered references. Switchyard
+offers `attach_image` for direct inspection and `forward_image` for sending
+selected images to the image specialist. Supply explicit `image_ids` for
+images displayed by Python's `show()` or from earlier messages. Omitting
+the IDs selects only the current user's uploads. Both tools list the
+available IDs and require a selection when there are no current uploads.
+The image specialist can only return
+a handback. Ordinary delegation keeps images masked, even when both roles use
+the same model. Omit `image_target` to send images directly as usual.
+
+Every returned specialist response contributes to the session's turn usage,
+including image calls and delegations whose tools or handbacks fail. A persisted
+`SpecialistUsage` metadata event retains the target, model and provider usage
+without inserting specialist responses into the lead's conversation. Session
+and ACP totals include these calls; workers do not change the lead's context
+size. `missing_usage_calls` counts responses with absent or all-zero provider usage, and has an
+`attributed_missing_usage_calls` counterpart for child sessions. These counters
+cover returned responses; billing reconciliation still needs provider records.
+
+For per-model export, configure the existing message journal with
+`enable_tracing(exporters=[exporters.journal_file(path, strict=True)])`.
+Strict file journals persist a `call_start` before dispatch and a normalized
+`call` record before parsing, including attempts that NOOA retries. This uses
+the same journal as the viewer and custom clients; there is no inference proxy
+or OpenAI wire-format requirement. Missing usage remains unknown. Strict
+journaling disables SDK retries; use NOOA's `RetryConfig` so attempts are visible.
+Custom transports use `nooa.tracing.journal_llm_attempt(model=..., messages=...)`
+and `attempt.record(raw_response)` around each provider attempt. The existing
+`journal_llm_call` remains available for finished calls, but finished-only
+records cannot establish completeness after an interruption. Costs are estimates
+when reported, and require provider records for billing reconciliation.
+
+To run the offline routing tests, use the same `uv run --with-requirements` prefix and
+replace `nooa atom ...` with `pytest packages/nooa-atom/tests/test_switchyard.py`.
+
 ## Opt-in benchmark runtime profile
 
 Normal Atom installs do not install the benchmark library bundle. The explicit

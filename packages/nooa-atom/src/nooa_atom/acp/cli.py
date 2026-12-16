@@ -102,6 +102,17 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
 
 @click.command()
 @click.option(
+    "--switchyard",
+    type=click.Path(exists=True, dir_okay=False, resolve_path=True, path_type=Path),
+    help="Start Atom with a Switchyard delegation TOML file.",
+)
+@click.option("--switchyard-route", help="Delegation route name in --switchyard (default: team).")
+@click.option(
+    "--switchyard-shell",
+    is_flag=True,
+    help="Allow ordinary Switchyard delegates to run workspace shell commands.",
+)
+@click.option(
     "--client-type",
     type=click.Choice(("completion", "responses")),
     default=None,
@@ -178,6 +189,9 @@ def _resolve_agent_spec(_ctx: click.Context, _param: click.Parameter, value: str
 @click.pass_context
 def command(
     ctx: click.Context,
+    switchyard: Path | None,
+    switchyard_route: str | None,
+    switchyard_shell: bool,
     client_type: str | None,
     agent_spec: str | None,
     sessions_dir: Path | None,
@@ -240,6 +254,19 @@ def command(
     # untrusted one must not set keys (nooa.workspace_trust).
     load_secrets_into_env(include_project=launch_project_trusted())
     nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+    team = None
+    if switchyard is not None:
+        if client_type == "responses":
+            raise click.UsageError("--switchyard requires Chat Completions.")
+        from nooa_atom.switchyard import Team
+
+        try:
+            team = Team(switchyard, switchyard_route or "team", shell=switchyard_shell)
+        except (OSError, ValueError, ImportError) as exc:
+            raise click.UsageError(str(exc)) from exc
+        model = team.alias
+    elif switchyard_route or switchyard_shell:
+        raise click.UsageError("Switchyard options require --switchyard FILE.")
 
     def llm_factory(alias: str | None, workspace: Path) -> Any:
         # Called per session with the alias it asks for; None is the default.
@@ -247,6 +274,10 @@ def command(
         from nooa_atom.workspace import models
 
         name = alias or model or models.default_model(workspace)
+        if team is not None and name == team.alias:
+            return team.client()
+        if name and name.startswith("switchyard:"):
+            raise click.UsageError(f"Start Atom with --switchyard configured for {name}.")
         if name is None:
             raise click.UsageError(
                 f"No model configured for {workspace}: set NOOA_MODEL or run 'nooa connect'."
