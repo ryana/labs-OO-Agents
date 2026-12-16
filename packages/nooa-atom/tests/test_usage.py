@@ -144,3 +144,25 @@ def _row(text: str, label: str) -> str:
         if line.strip().startswith(label + " "):
             return line.strip()[len(label) :].strip().replace(",", "")
     raise AssertionError(f"no {label!r} row in:\n{text}")
+
+
+async def test_missing_child_usage_rolls_up_and_survives_reload(
+    registry, root_options, models, sessions_dir
+):
+    models.scripts[None] = [
+        cell(
+            "a = await self.session.delegate('A', 'a', kept=True, name='a')\n"
+            "await a.wait()\nreturn_result(Done(explanation='ok'))",
+            usage=CALL,
+        )
+    ]
+    models.scripts["a"] = [work_done("a done", usage=None)]
+    root = await registry.create(root_options)
+    await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    usage = root.info.usage
+    assert usage.missing_usage_calls == 0
+    assert usage.attributed_missing_usage_calls == 1
+    assert usage.with_attributed().missing_usage_calls == 1
+    await registry.close_all()
+    stored = SessionStore(sessions_dir).get(root.id).usage
+    assert stored.attributed_missing_usage_calls == 1

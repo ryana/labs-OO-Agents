@@ -53,6 +53,16 @@ The image specialist can only return
 a handback. Ordinary delegation keeps images masked, even when both roles use
 the same model. Omit `image_target` to send images directly as usual.
 
+Every returned specialist response contributes to the session's turn usage,
+including image calls and delegations whose tools or handbacks fail. A persisted
+`SpecialistUsage` metadata event retains the target, model and provider usage
+without inserting specialist responses into the lead's conversation. Session
+and ACP totals include these calls; workers do not change the lead's context
+size. `missing_usage_calls` counts responses with absent or all-zero provider usage, and has an
+`attributed_missing_usage_calls` counterpart for child sessions. These counters
+cover returned responses; billing reconciliation for failed HTTP attempts needs
+an inference gateway or provider records.
+
 To run the offline routing tests, use the same `uv run --with` prefix and
 replace `nooa atom ...` with `pytest packages/nooa-atom/tests/test_switchyard.py`.
 

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import tomllib
+from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 from nooa.context_blocks import ResultStatus, ToolResult
 from nooa.media import Image
 from nooa.unifiedllm import CacheBoundary, CompletionClient, Tool
+from nooa_atom.session.events import SpecialistUsage
 
 logger = logging.getLogger(__name__)
 active_turn: ContextVar[RoutingTurn | None] = ContextVar("switchyard_turn", default=None)
@@ -144,8 +146,15 @@ class SwitchyardClient(CompletionClient):
 class RoutingTurn:
     """One generation. Each lead decision gets its own pre-routing history."""
 
-    def __init__(self, client: SwitchyardClient, notification):
+    def __init__(
+        self,
+        client: SwitchyardClient,
+        notification,
+        *,
+        record_usage: Callable[[SpecialistUsage], Any] | None = None,
+    ):
         self.client = client
+        self.record_usage = record_usage
         self.offered: set[str] = set()
         self.attached: dict[str, Any] = {}
         # Atom renders status and Python output as additional user messages
@@ -287,6 +296,14 @@ class RoutingTurn:
         start = len(messages)
         for _ in range(_SPECIALIST_TURNS):
             response = await worker.acall(messages, tools=tools, tool_choice="required")
+            if self.record_usage is not None:
+                self.record_usage(
+                    SpecialistUsage(
+                        target=target,
+                        model_name=self.client.team.settings[target]["model"],
+                        usage=response.usage,
+                    )
+                )
             logger.info("Switchyard target=%s usage=%s", target, response.usage)
             messages.append(response)
             calls = response.tool_calls

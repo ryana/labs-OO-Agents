@@ -272,7 +272,11 @@ class AtomCodeAct(CodeActV2):
         # pending delegation snapshot local to one CodeAct generation.
         client = getattr(runtime.agent, "llm", None)
         if isinstance(client, SwitchyardClient):
-            turn = RoutingTurn(client, call.kwargs.get("notification", {}))
+            turn = RoutingTurn(
+                client,
+                call.kwargs.get("notification", {}),
+                record_usage=runtime.event_manager.add,
+            )
             tokens.append((active_turn, active_turn.set(turn)))
         cwd = getattr(runtime.agent, "cwd", None)
         if cwd is not None:

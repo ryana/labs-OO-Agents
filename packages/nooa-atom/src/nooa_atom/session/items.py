@@ -348,10 +348,12 @@ USAGE_FIELDS = (
     "reasoning_tokens",
     "total_tokens",
     "cost_usd",
+    "missing_usage_calls",
 )
 """A session's own usage fields; each has an ``attributed_`` twin for its children.
 
-The names match ``nooa.llm_types.LLMUsage``, which a model response carries.
+Token and cost names match ``nooa.llm_types.LLMUsage``. ``missing_usage_calls``
+counts responses with absent or unusable usage instead of implying zero usage.
 """
 
 
@@ -373,6 +375,9 @@ class Usage(BaseModel):
     reasoning_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float = 0.0
+    missing_usage_calls: int = 0
+    """Responses with absent or all-zero usage; known tokens may be incomplete."""
+    attributed_missing_usage_calls: int = 0
     attributed_input_tokens: int = 0
     attributed_output_tokens: int = 0
     attributed_cached_input_tokens: int = 0

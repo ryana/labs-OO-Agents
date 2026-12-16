@@ -36,6 +36,7 @@ def provider(monkeypatch, tmp_path, sessions_dir):
     monkeypatch.setenv("OPENAI_API_KEY", "ambient")
     calls = []
     script = []
+    omit_worker_usage = False
 
     async def send(client, request, **kwargs):
         body = json.loads(request.content)
@@ -62,13 +63,25 @@ def provider(monkeypatch, tmp_path, sessions_dir):
                 "created": 1,
                 "model": body["model"],
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": message}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+                "usage": (
+                    None
+                    if omit_worker_usage and request.url.host == "127.0.0.1"
+                    else {
+                        "prompt_tokens": 120 if request.url.host == "127.0.0.1" else 12,
+                        "completion_tokens": 30 if request.url.host == "127.0.0.1" else 3,
+                        "total_tokens": 150 if request.url.host == "127.0.0.1" else 15,
+                    }
+                ),
             },
         )
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
-    async def run(actions, *, shell=False, config=EXAMPLE, uploads=True):
+    async def run(
+        actions, *, shell=False, config=EXAMPLE, uploads=True, missing_worker_usage=False
+    ):
+        nonlocal omit_worker_usage
+        omit_worker_usage = missing_worker_usage
         team = Team(config, "team", shell=shell)
         script.extend(actions)
         registry = SessionRegistry(
@@ -94,6 +107,24 @@ def provider(monkeypatch, tmp_path, sessions_dir):
         finally:
             await registry.close_all()
         assert not script
+        lead_calls = sum(host != "127.0.0.1" for host, _, _ in calls)
+        worker_calls = len(calls) - lead_calls
+        counted_workers = 0 if missing_worker_usage else worker_calls
+        usage = root.info.usage
+        assert usage.input_tokens == lead_calls * 12 + counted_workers * 120
+        assert usage.output_tokens == lead_calls * 3 + counted_workers * 30
+        assert usage.missing_usage_calls == (worker_calls if missing_worker_usage else 0)
+        assert usage.last_input_tokens == 12  # workers don't change lead context size
+        stored = SessionStore(sessions_dir).get(root.id).usage
+        assert stored.own() == usage.own()
+        records = SessionStore._read_rows(
+            root.handle.path, event_types=frozenset({"SpecialistUsage"})
+        )
+        assert len(records) == worker_calls
+        assert all(
+            data["target"] == "qwen" and data["model_name"] == "openai/qwen3.8-flash-next-nvfp4"
+            for _, data in records
+        )
         return calls
 
     return run
@@ -265,3 +296,27 @@ async def test_generated_image_does_not_replace_upload_default(provider):
     ]
     assert _images(selected) == [Image.from_bytes(PNG + b"3", media_type="image/png").data_url]
     assert all(not _images(b) for b in (first, shown, returned, final))
+
+
+async def test_failed_handback_usage_is_still_counted(provider):
+    calls = await provider(
+        [
+            ("switchyard_delegate", {"target": "qwen", "assignment": "check"}),
+            ("switchyard_handback", {"status": "invalid", "summary": "bad"}),
+            FINISH,
+        ]
+    )
+    assert len(calls) == 3
+    assert "failed" in str(calls[-1][2]["messages"])
+
+
+async def test_missing_worker_usage_is_reported(provider):
+    calls = await provider(
+        [
+            ("forward_image", {"image_ids": ["img_1"]}),
+            HAND_BACK,
+            FINISH,
+        ],
+        missing_worker_usage=True,
+    )
+    assert len(calls) == 3

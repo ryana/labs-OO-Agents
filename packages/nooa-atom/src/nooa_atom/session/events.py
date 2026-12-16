@@ -8,6 +8,7 @@ from pydantic import Field
 
 from nooa.context_blocks import EventBase, Metadata
 from nooa.context_blocks.roles import Role
+from nooa.llm_types import LLMUsage
 from nooa_atom.session.items import TurnCancelled, Usage
 
 
@@ -193,6 +194,20 @@ class ChildClosed(Metadata):
     _role: ClassVar[Role] = Role.METADATA
 
     child_id: str = ""
+
+
+class SpecialistUsage(Metadata):
+    """One specialist response's usage, without adding it to lead history.
+
+    Recorded before executing tools or validating handbacks, including failed
+    delegations. The session counts it in the current turn's own usage.
+    """
+
+    _role: ClassVar[Role] = Role.METADATA
+
+    target: str
+    model_name: str
+    usage: LLMUsage | None = None
 
 
 class UsageAttributed(Metadata):
