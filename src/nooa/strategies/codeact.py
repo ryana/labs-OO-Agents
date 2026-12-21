@@ -744,6 +744,12 @@ class CodeActStrategy(CompositeStrategy):
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
 
+    async def _generate_iteration(
+        self, runtime: RuntimeServices, **params: Any
+    ) -> tuple[Any, str] | _ToolCallsResult:
+        """Allow a strategy to finish an iteration without dispatching any tools."""
+        return await runtime.generate(**params)
+
     def _build_sampling_kwargs(self) -> dict[str, Any]:
         """Build sampling kwargs for llm calls, excluding None values."""
         return build_sampling_kwargs(self.config)
@@ -1227,11 +1233,18 @@ Standard Python builtins and agent instance (`self`) are available."""
                 try:
                     # generate() rebuilds the conversation from event_manager each call,
                     # so events added in prior iterations change what the LLM sees.
-                    response, event_id = await runtime.generate(
+                    generated = await self._generate_iteration(
+                        runtime,
                         tools=tools,
                         tool_choice=tool_choice,
                         **self._build_sampling_kwargs(),
                     )
+                    if isinstance(generated, _ToolCallsResult):
+                        turn_state.success = True
+                        turn_state.is_final = True
+                        write_back_session_locals(call)
+                        return generated.final_value
+                    response, event_id = generated
                 except TERMINAL_LLM_ERRORS:
                     # Admission rejections (including queue overflow) are
                     # application policy decisions, not provider faults that

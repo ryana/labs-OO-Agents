@@ -45,6 +45,7 @@ from nooa_atom.skills.manager import SkillManager, call_form
 from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 
 with hidden:
+    import asyncio
     import contextvars
     import inspect
     import re
@@ -55,6 +56,7 @@ with hidden:
     from nooa import no_trace
     from nooa.config import CodeActConfig, PredictConfig, TruncationConfig
     from nooa.config.truncation_config import CaptureConfig, FormatConfig
+    from nooa.events import Feedback
     from nooa.interactive import InteractiveAgent, require_task_result
     from nooa.runtime.capture_scope import CaptureScope
     from nooa.runtime.channels import ChannelReader
@@ -66,6 +68,7 @@ with hidden:
     from nooa.tools import TodoManager
     from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
+    from nooa.unifiedllm import TERMINAL_LLM_ERRORS
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
     from nooa_atom.agent.conditions import PERSON_NAMES
@@ -79,6 +82,7 @@ with hidden:
     from nooa_atom.agent.read_guard import ReadGuard, current_guard
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
+    from nooa_atom.agent.worker_budget import WorkerBudget, WorkerLimits
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -292,8 +296,22 @@ class AtomCodeAct(CodeActV2):
             call.return_type = contract.return_type
         worker = contract is not None and runtime.agent._turn_policy == "child"
         tokens.append((current_guard, current_guard.set(ReadGuard() if worker else None)))
+        limits = getattr(runtime.agent, "_worker_limits", None) if worker else None
         try:
-            result = await super().execute(runtime, call)
+            if limits is None:
+                result = await super().execute(runtime, call)
+            else:
+                budget = runtime.agent._budget = WorkerBudget(limits)
+                deadline = asyncio.timeout(limits.seconds)
+                try:
+                    async with deadline:
+                        result = await super().execute(runtime, call)
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    result = budget._result("time limit expired")
+                finally:
+                    runtime.agent._budget = None
         finally:
             for var, token in reversed(tokens):
                 var.reset(token)
@@ -306,6 +324,33 @@ class AtomCodeAct(CodeActV2):
         ):
             runtime.agent._reflection_candidate = (result, call.id, call.task_tag)
         return result
+
+    async def _generate_iteration(self, runtime: Any, **params: Any) -> Any:
+        budget = getattr(runtime.agent, "_budget", None) if current_guard.get() else None
+        if budget is None:
+            return await super()._generate_iteration(runtime, **params)
+        reminder, reason = budget._begin(params)
+        runtime.event_manager.add(Feedback(content=reminder))
+        if reason:
+            params.pop("tools", None)
+            params.pop("tool_choice", None)
+        try:
+            response, tag = await runtime.generate(**params)
+        except TERMINAL_LLM_ERRORS:
+            raise
+        except Exception:
+            if not reason:
+                raise
+            return _ToolCallsResult(True, budget._result(reason + ", report failed"))
+        budget._charge(response, params)
+        if reason:
+            # No dispatch, even if a provider ignores the absence of tools.
+            text = response.content.strip() if not response.tool_calls else ""
+            complete = text.startswith("COMPLETE:") and response.finish_reason == "stop"
+            return _ToolCallsResult(True, budget._result(reason, text, complete=complete))
+        if budget.remaining_output_tokens == 0:
+            return _ToolCallsResult(True, budget._result("output token limit"))
+        return response, tag
 
     async def _process_guarded_tool_call(
         self,
@@ -327,6 +372,9 @@ class AtomCodeAct(CodeActV2):
         action, args = self._loop_guard_action(tool_call)
         code = args.get("code") if isinstance(args, dict) else None
         failed, output = self._tool_call_outcome(runtime, tool_call.id, start)
+        budget = getattr(runtime.agent, "_budget", None)
+        if budget and output.strip():
+            budget._progress = output[:1000]
         count = guard.observe(code if isinstance(code, str) else "", output, failed)
         if count < 3:
             return result
@@ -725,6 +773,8 @@ self.jobs.launch(sh.run("pytest -q"), name="tests")
 job = self.jobs.launch(Shell(), name="sh")
 r = await job.send("make")
 done = await Subagent("fix parser").run(todo)  # one-shot -> TaskResult
+# For a short job, set max_iterations, max_output_tokens_total or timeout_seconds.
+# Limits include the final report. Check for a partial result.
 rev = self.jobs.launch(Subagent("review"), name="review")  # kept child
 req = rev.send(todo)
 await rev.message("also check the docs")  # note, even mid-turn
@@ -806,6 +856,14 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
 
     # The role the host gave this agent (``nooa_atom.agent.roles``): the policy its
     # handle() turns enforce and the instructions of the ``role`` block.
+    _worker_limits: Annotated[WorkerLimits | None, hidden, nosnapshot] = None
+    _budget: Annotated[WorkerBudget | None, hidden, nosnapshot] = None
+
+    @property
+    def budget(self) -> WorkerBudget | None:
+        """Remaining iterations, output tokens and seconds for this delegated turn."""
+        return self._budget
+
     _turn_policy: Annotated[str, hidden, nosnapshot]
     _role_instructions: Annotated[str | None, hidden, nosnapshot]
     _namespace_lifetime: Annotated[str, hidden, nosnapshot]

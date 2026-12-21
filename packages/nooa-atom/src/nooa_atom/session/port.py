@@ -112,6 +112,7 @@ class SessionPort:
         permission_mode: str | None = None,
         todo: Any = None,
         route: Any = None,
+        worker_limits: Any = None,
         **removed: Any,
     ) -> ChildRef:
         """Create a child session that works on ``prompt``; return its ``ChildRef``.
@@ -150,6 +151,8 @@ class SessionPort:
         registry = self._registry
 
         async def hand_over(child: Session) -> None:
+            if worker_limits is not None:
+                child._agent._worker_limits = worker_limits
             if route is not None:
                 registry.route_child(child.id, route)
             # A benchmark description is task context, not permission to create

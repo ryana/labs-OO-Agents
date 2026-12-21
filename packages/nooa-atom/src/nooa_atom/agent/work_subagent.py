@@ -36,6 +36,7 @@ from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.tools import Todo as _AnyTodo
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import current_name, describe, emitter
+from nooa_atom.agent.worker_budget import WorkerLimits
 from nooa_atom.session.items import ChildFailed, ChildQuestion, ChildResult, TaskResult
 from nooa_atom.session.names import is_valid_name
 from nooa_atom.tools.todo_list import Todo
@@ -175,7 +176,8 @@ class Subagent:
     Awaiting a request blocks until the child ends its turn (with a
     ``TaskResult`` or a ``Question``). Cancelling a request stops the child's turn; cancelling ``rev`` closes
     it. The brief is all it sees of your task, and its ``self.message()``
-    notes arrive as job items.
+    notes arrive as job items. Optional limits apply per request and include
+    a final tool-free report. A partial report requires follow-up.
     """
 
     __nosnapshot__ = True  # bound to a live session once used
@@ -183,7 +185,19 @@ class Subagent:
     description: str  # Short title for people; the child's name comes from the job's
     model: str | None  # Model alias; the session's own when None
 
-    def __init__(self, description: str = "", *, model: str | None = None) -> None:
+    def __init__(
+        self,
+        description: str = "",
+        *,
+        model: str | None = None,
+        max_iterations: int | None = None,
+        max_output_tokens_total: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        limits = WorkerLimits(max_iterations, max_output_tokens_total, timeout_seconds)
+        self._limits = (
+            limits if any((max_iterations, max_output_tokens_total, timeout_seconds)) else None
+        )
         self.description = description
         self.model = model
         self._port: Any = None
@@ -507,4 +521,5 @@ async def _start(
         kept=kept,
         todo=handed,
         route=route,
+        **({"worker_limits": sub._limits} if sub._limits else {}),
     )
