@@ -13,11 +13,12 @@ import os
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import typing
 import uuid
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -334,7 +335,20 @@ class SQLiteEventBackend:
             order = self._insertion_counter
             self._insertion_counter += 1
             try:
-                self._do_store(tag, event, data, order)
+                try:
+                    self._do_store(tag, event, data, order)
+                except sqlite3.OperationalError as busy:
+                    # The transaction context rolled back the event and active tag
+                    # together. Reuse the exact row and allow one more busy timeout.
+                    if (
+                        getattr(busy, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                        or self._conn.in_transaction
+                    ):
+                        raise
+                    try:
+                        self._do_store(tag, event, data, order)
+                    except sqlite3.DatabaseError as retry:
+                        raise busy from retry
             except sqlite3.OperationalError as e:
                 if "disk I/O error" not in str(e) or self._on_io_error is None:
                     raise
@@ -989,6 +1003,13 @@ class SQLiteStorageManager:
     def path(self) -> Path | None:
         """Filesystem path for this storage, or ``None`` for in-memory storage."""
         return None if self._db_path == ":memory:" else Path(self._db_path)
+
+    def export_database(self, path: Path) -> None:
+        """Publish a consistent SQLite copy without replacing an existing session."""
+        with self._db_lock, tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+            with closing(sqlite3.connect(tmp.name)) as destination:
+                self._conn.backup(destination)
+            os.link(tmp.name, path)
 
     def save_snapshot(self, agent: Agent) -> str:
         snapshot = AgentSnapshot.from_agent(agent)

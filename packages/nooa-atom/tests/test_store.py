@@ -483,3 +483,50 @@ def test_a_dead_local_owner_record_is_not_held(tmp_path):
     lock.write_text(f"{_dead_pid()} {socket.gethostname()}")
     assert _lock_is_held(lock) is False
     assert store.is_active(handle.id) is False
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_rollback_journal_busy_retries_identical_event_once(sessions_dir, monkeypatch, release):
+    from contextlib import closing
+
+    from nooa.events import Feedback
+
+    store = SessionStore(sessions_dir)
+    with store.create() as handle, closing(sqlite3.connect(handle.path)) as reader:
+        handle.set_title("one")
+        handle.set_title("two")
+        backend = handle.storage.event_backend
+        original = backend._do_store
+        backend._conn.execute("PRAGMA busy_timeout=5")
+        reader.execute("PRAGMA query_only=ON")
+        cursor = reader.execute("SELECT * FROM events")
+        assert cursor.fetchone() is not None
+        calls = []
+        errors = []
+
+        def save(*args):
+            calls.append(args)
+            try:
+                original(*args)
+            except sqlite3.OperationalError as error:
+                errors.append(error)
+                if release:
+                    cursor.close()
+                raise
+
+        monkeypatch.setattr(backend, "_do_store", save)
+        event = Feedback(content="next")
+        if release:
+            handle.events.add(event)
+        else:
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                handle.events.add(event)
+            assert caught.value is errors[0]
+        assert len(calls) == 2 and calls[0] == calls[1]
+        assert errors[0].sqlite_errorcode == sqlite3.SQLITE_BUSY
+        cursor.close()
+        rows = reader.execute("SELECT event_id FROM events ORDER BY insertion_order").fetchall()
+        assert len(rows) == 3 + int(release)
+        if release:
+            assert rows[-1] == (event.id,)
+        assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)

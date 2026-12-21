@@ -13,6 +13,7 @@ Used by benchmarks and scripts::
 """
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -74,13 +75,17 @@ async def open_tree(
         from nooa_atom.agent.factory import create_session_agent
 
         agent_factory = create_session_agent
-    store = SessionStore(sessions_root(options.workspace, options.sessions_dir))
+    store = SessionStore(
+        sessions_root(options.workspace, options.sessions_dir),
+        private_live=os.getenv("NOOA_PRIVATE_SESSIONS") == "1",
+    )
     registry = SessionRegistry(store, agent_factory=agent_factory, llm_factory=llm_factory)
     try:
         root = await registry.create(options, prepare=_trace_turns)
         yield Tree(registry=registry, root=root)
     finally:
         await registry.close_all()
+    store.check_exports()
 
 
 async def _trace_turns(session: Session) -> None:

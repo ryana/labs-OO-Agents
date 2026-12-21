@@ -23,6 +23,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import types
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -1253,8 +1254,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # The call ends here, so keep what its cells changed.
                     write_back_session_locals(call)
                     raise
-                except ContextAssemblyError:
-                    # Assembly is deterministic local code; retrying repeats the failure.
+                except (ContextAssemblyError, sqlite3.DatabaseError):
+                    # A failed response save is local too. Never resubmit the model
+                    # request or mask the original error with another failed write.
                     turn_state.is_final = True
                     raise
 

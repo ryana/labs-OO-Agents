@@ -49,6 +49,7 @@ with hidden:
     import contextvars
     import inspect
     import re
+    import sqlite3
     import sys
     import time
     import types
@@ -336,7 +337,7 @@ class AtomCodeAct(CodeActV2):
             params.pop("tool_choice", None)
         try:
             response, tag = await runtime.generate(**params)
-        except TERMINAL_LLM_ERRORS:
+        except (*TERMINAL_LLM_ERRORS, sqlite3.DatabaseError):
             raise
         except Exception:
             if not reason:

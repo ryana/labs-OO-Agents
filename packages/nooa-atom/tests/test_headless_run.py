@@ -112,3 +112,62 @@ async def test_the_turn_loop_registers_the_tracing_hooks(tmp_path, monkeypatch):
 
     assert run.done is not None
     assert calls
+
+
+async def test_private_session_blocks_worker_database_reads_and_preserves_output(
+    tmp_path, monkeypatch
+):
+    from atom_test_agents import PUBLIC_ATOM_SPEC, AtomModels, task_done
+    from nooa_atom.hosts.headless import open_tree
+
+    monkeypatch.setenv("NOOA_PRIVATE_SESSIONS", "1")
+    options = SessionOptions(workspace=tmp_path, agent_spec=PUBLIC_ATOM_SPEC)
+    models = AtomModels()
+    models.scripts[None] = [
+        cell(
+            "job = self.jobs.launch(Subagent().run('check'), name='reader')\n"
+            "return_result(Done(explanation=(await job).report))"
+        )
+    ]
+    store = SessionStore(sessions_root(tmp_path))
+    async with open_tree(options, agent_factory=models) as tree:
+        parent_id = tree.root.id
+        db = store.path_for(parent_id)
+        assert not db.exists()
+        (tmp_path / "project").write_text("shared")
+        models.scripts["reader"] = [
+            cell(
+                "import sqlite3\n"
+                f"uri = {db.as_uri()!r} + '?mode=ro'\n"
+                "try:\n"
+                "    sqlite3.connect(uri, uri=True)\n"
+                "except sqlite3.OperationalError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise AssertionError('live parent store is readable')\n"
+                f"r = await Shell().run(\"test ! -r '{db}' && cat project > copy\")\n"
+                "assert r.returncode == 0"
+            ),
+            task_done(report="read project"),
+        ]
+        result = await asyncio.wait_for(tree.root.prompt("test"), TIMEOUT)
+        assert result.explanation == "read project"
+        assert (tmp_path / "copy").read_text() == "shared"
+        assert not db.exists()
+    assert store.get(parent_id).id == parent_id
+    with store.open(parent_id) as handle:
+        assert handle.storage.path == db
+        assert handle.storage.get_latest_snapshot_id() is not None
+
+
+async def test_private_export_cannot_replace_an_existing_file(tmp_path, monkeypatch):
+    import pytest
+    from nooa_atom.hosts.headless import open_tree
+
+    monkeypatch.setenv("NOOA_PRIVATE_SESSIONS", "1")
+    with pytest.raises(RuntimeError, match="archive private session") as failure:
+        async with open_tree(_options(tmp_path)) as tree:
+            target = tree.root.handle.path
+            target.write_text("keep this")
+    assert isinstance(failure.value.__cause__, FileExistsError)
+    assert target.read_text() == "keep this"

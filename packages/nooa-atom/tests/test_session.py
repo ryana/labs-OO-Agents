@@ -956,3 +956,26 @@ async def test_a_waiting_message_is_sent_before_the_turn_ends(make_session):
     await until(lambda: ("turn_ended", None) in seen)
     assert _agent_lines(session) == ["Tests are still running."]
     assert seen.index(("agent_event", "AgentMessage")) < seen.index(("turn_ended", None))
+
+
+async def test_response_save_error_survives_failed_turn_recording(make_session, monkeypatch):
+    session, llm = make_session(done("first"))
+    backend = session.handle.storage.event_backend
+    original = backend.store
+    primary = sqlite3.OperationalError("response database busy")
+    failed = []
+
+    def fail_write(tag, event):
+        if event.event_type in {"LLMResponse", "TurnEnded", "Error"}:
+            failed.append(event.event_type)
+            if len(failed) == 1:
+                raise primary
+            raise sqlite3.OperationalError("secondary failure")
+        original(tag, event)
+
+    monkeypatch.setattr(backend, "store", fail_write)
+    with pytest.raises(TurnFailedError) as caught:
+        await asyncio.wait_for(session.prompt("one"), TIMEOUT)
+    assert caught.value.error is primary
+    assert len(llm.calls) == 1
+    assert failed == ["LLMResponse", "TurnEnded"]
