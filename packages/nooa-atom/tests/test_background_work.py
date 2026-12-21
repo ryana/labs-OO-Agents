@@ -289,7 +289,7 @@ async def test_paths_of_jobs_and_a_grandchild(tmp_path, sessions_dir):
     assert "You own the assignment below. You can ask" in first
     deeper = str(models.llms["verifier"].calls[0].messages)
     assert (
-        "Your job ID /root/review_pr_462/verifier refers to you. Parent ID: /root/review_pr_462."
+        "Your job ID /root/review_pr_462/verifier refers to you. Your parent has ID /root/review_pr_462."
         in deeper
     )
 

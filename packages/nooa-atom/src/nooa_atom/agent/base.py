@@ -1045,14 +1045,14 @@ def _child_prompt(
     kind = (
         "You can ask your parent questions and may get follow-ups."
         if kept
-        else "One-shot task: you can't ask questions; decide, and state your assumptions in "
+        else "This is a one-shot task. You cannot ask questions. State your assumptions in "
         "the report."
     )
     lines = [
         f"You are worker {path.rsplit('/', 1)[-1]}. Your parent is {parent_path.rsplit('/', 1)[-1]}. "
         f"You own the assignment below.{task} {kind}",
-        f"Your job ID {path} refers to you. Parent ID: {parent_path}. "
-        "These IDs describe agents, not directories. Use the current workspace unless instructed otherwise.",
+        f"Your job ID {path} refers to you. Your parent has ID {parent_path}. "
+        "Use the current workspace unless instructed otherwise. Never interpret job IDs as paths.",
         "",
     ]
     lines.append(_todo_prompt(todo) if todo is not None else str(prompt))

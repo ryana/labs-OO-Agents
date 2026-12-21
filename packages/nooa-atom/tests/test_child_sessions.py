@@ -429,7 +429,7 @@ async def test_a_delegated_text_prompt_says_it_is_one_shot(
     await asyncio.wait_for(root.prompt("go"), TIMEOUT)
     prompt = _messages(atom_models, "w")
     assert "You are worker w. Your parent is root." in prompt
-    assert "You own the assignment below. One-shot task: you can" in prompt
+    assert "You own the assignment below. This is a one-shot task. You cannot ask questions." in prompt
     assert "Your job ID /root/w refers to you." in prompt
     assert "Use the current workspace" in prompt
     assert "TEXT-TASK" in prompt and "TEXT-BRIEF" in prompt

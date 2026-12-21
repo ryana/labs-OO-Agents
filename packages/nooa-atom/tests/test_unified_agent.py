@@ -102,7 +102,7 @@ async def test_one_shot_subagent_returns_its_task_result_and_notes_are_job_items
     assert await asyncio.wait_for(root.prompt("fix it"), TIMEOUT) == Done(explanation="REPORT-1")
     await _settle(root)
     assert "CHILD-PROMPT: fix it" in _prompt(models, "fix")
-    assert "One-shot task" in _prompt(models, "fix")
+    assert "one-shot task" in _prompt(models, "fix")
     assert len(models.llms[None].calls) == 2  # the note's turn ran
     for name in (None, "fix"):
         call = models.llms[name].calls[0]
