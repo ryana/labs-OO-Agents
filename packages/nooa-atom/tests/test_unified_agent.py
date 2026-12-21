@@ -513,6 +513,8 @@ async def test_first_call_offers_one_work_vocabulary(
         "class Question",
         "class Files",
         "stdout_path",
+        "r.read_stdout_bytes()",
+        'show(Image.from_file("frame.png"))',
         'notification["jobs"]',
         "<status ",
         ROLE_INSTRUCTIONS[MODES[method]],
