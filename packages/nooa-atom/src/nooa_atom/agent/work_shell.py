@@ -177,6 +177,9 @@ class CommandResult:
     stdout_path: str | None = None
     stderr_path: str | None = None
 
+    def _job_repr_detail(self) -> str:
+        return f"exit={self.returncode}" + (", timed_out=True" if self.timed_out else "")
+
 
 class _Capture:
     """One stream as a bounded ``TextStream`` (bytes): head and tail in memory, all of it in a file.

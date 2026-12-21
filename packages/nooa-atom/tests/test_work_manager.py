@@ -104,6 +104,7 @@ async def test_finish_before_await_withdraws_the_event(setup):
     assert [e.kind for e in channel.snapshot()] == ["done"]
     assert await job == 7
     assert channel.snapshot() == []
+    assert repr(job) == "Job('quick', done)"
     assert await job == 7  # read back again; still nothing queued
     assert channel.snapshot() == []
 
