@@ -42,6 +42,15 @@ async def test_one_shot_result_and_streams(manager, tmp_path):
     assert r.stdout == f"piped\n{tmp_path}\n"
 
 
+@pytest.mark.parametrize("code", [0, 1, 124])
+async def test_completed_shell_job_repr_shows_exit_code(manager, tmp_path, code):
+    job = manager.launch(Shell(tmp_path).run(f"(exit {code})"), name="build")
+    assert "exit=" not in repr(job)
+    result = await job
+    assert job.status == "done" and result.returncode == code
+    assert repr(job) == f"Job('build', done, exit={code}, {job.summary})"
+
+
 async def test_one_shot_timeout(manager):
     r = await manager.launch(Shell().run("sleep 30; echo never", timeout=0.3))
     assert (r.returncode, r.timed_out, r.stdout) == (124, True, "")
@@ -979,6 +988,7 @@ async def test_a_launched_run_with_a_timeout_ends_its_job(manager, tmp_path):
     job = manager.launch(shell.run("sleep 30; echo never", timeout=0.3), name="slow")
     r = await asyncio.wait_for(job, 10)
     assert (r.returncode, r.timed_out, r.stdout) == (124, True, "")
+    assert repr(job) == f"Job('slow', done, exit=124, timed_out=True, {job.summary})"
     assert (await shell.run("echo after")).stdout == "after\n"  # the shell goes on
 
 
