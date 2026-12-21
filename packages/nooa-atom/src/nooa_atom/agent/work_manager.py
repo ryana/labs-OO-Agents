@@ -1191,7 +1191,7 @@ class WorkManager:
         """
         if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be finite and nonnegative")
-        snapshot = getattr(self._outbox, "snapshot", None)
+        snapshot: Callable[[], list[Any]] | None = getattr(self._outbox, "snapshot", None)
         if not callable(snapshot):
             raise TypeError("wait_any requires an outbox with snapshot()")
         try:
