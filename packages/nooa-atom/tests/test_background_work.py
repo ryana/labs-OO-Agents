@@ -285,9 +285,13 @@ async def test_paths_of_jobs_and_a_grandchild(tmp_path, sessions_dir):
     )
     assert "verifier" not in status  # only your own jobs and children
     first = str(models.llms["review_pr_462"].calls[0].messages)
-    assert "You are /root/review_pr_462, a child of /root. You can ask" in first
+    assert "You are worker review_pr_462. Your parent is root." in first
+    assert "You own the assignment below. You can ask" in first
     deeper = str(models.llms["verifier"].calls[0].messages)
-    assert "You are /root/review_pr_462/verifier, a child of /root/review_pr_462." in deeper
+    assert (
+        "Your job ID /root/review_pr_462/verifier refers to you. Parent ID: /root/review_pr_462."
+        in deeper
+    )
 
 
 async def test_the_queues_block_reads_unread_running_idle(tmp_path, sessions_dir):

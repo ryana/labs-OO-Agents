@@ -406,7 +406,7 @@ async def test_a_todo_and_a_brief_both_reach_a_spawned_child_with_the_parent_lin
     todo_id = root._agent.v.todo_id
     prompt = _messages(atom_models, "parser")
     assert (
-        f"You are /root/parser, a child of /root, working on Todo {todo_id}: Fix the parser. "
+        f"You own the assignment below. Work on Todo {todo_id}: Fix the parser. "
         "You can ask your parent questions and may get follow-ups." in prompt
     )
     assert f"Task [{todo_id}]: Fix the parser" in prompt
@@ -428,7 +428,10 @@ async def test_a_delegated_text_prompt_says_it_is_one_shot(
     root = await atom_registry.create(atom_options)
     await asyncio.wait_for(root.prompt("go"), TIMEOUT)
     prompt = _messages(atom_models, "w")
-    assert "You are /root/w, a child of /root. One-shot task: you can" in prompt
+    assert "You are worker w. Your parent is root." in prompt
+    assert "You own the assignment below. One-shot task: you can" in prompt
+    assert "Your job ID /root/w refers to you." in prompt
+    assert "Use the current workspace" in prompt
     assert "TEXT-TASK" in prompt and "TEXT-BRIEF" in prompt
 
 
