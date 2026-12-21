@@ -662,6 +662,8 @@ _WORK_EXAMPLES: Annotated[str, hidden] = """\
 # Work: self.jobs is for background work.
 sh = Shell()  # make one; bash starts on first use
 r = await sh.run("cd src && make")  # wait for it
+# r.stdout is a text preview. Use r.read_stdout_bytes() for complete data.
+# For local images use show(Image.from_file("frame.png")) to skip Base64.
 job = self.jobs.launch(sh.run("make"), name="build", progress=Throttle(seconds=5))  # background
 job.set_progress(None)  # quiet again
 self.jobs.after(600, lambda: "Check the training loss.")  # done value: the reminder
