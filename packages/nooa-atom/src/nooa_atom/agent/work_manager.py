@@ -475,8 +475,15 @@ class Job:
         return sum(sink.buffered() for sink in list(self._progress_sinks))
 
     def __repr__(self) -> str:
-        summary = self.summary
-        return f"Job({self.name!r}, {self._status}{', ' + summary if summary else ''})"
+        parts = [repr(self.name), self._status]
+        # Let result types opt in without importing shell code or printing the result.
+        detail = getattr(type(self._result), "_job_repr_detail", None)
+        if detail is not None:
+            with contextlib.suppress(Exception):
+                parts.append(_one_line(detail(self._result)))
+        if summary := self.summary:
+            parts.append(summary)
+        return f"Job({', '.join(parts)})"
 
     @property
     def _reader(self) -> _Reader | None:
