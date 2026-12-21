@@ -80,7 +80,7 @@ with hidden:
     )
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
-    from nooa_atom.agent.read_guard import ReadGuard, current_guard
+    from nooa_atom.agent.read_guard import ReadGuard, current_guard, read_probe
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
     from nooa_atom.agent.worker_budget import WorkerBudget, WorkerLimits
@@ -364,19 +364,28 @@ class AtomCodeAct(CodeActV2):
         llm_response_id: str | None,
     ) -> _ToolCallsResult | None:
         guard = current_guard.get()
-        start = len(runtime.event_manager.keys()) if guard else 0
+        if guard is None:
+            return await super()._process_guarded_tool_call(
+                tool_call, runtime, builtins, session, call, return_type, llm_response_id
+            )
+        action, args = self._loop_guard_action(tool_call)
+        code = args.get("code") if isinstance(args, dict) else None
+        if not isinstance(code, str):
+            code = ""
+        budget = getattr(runtime.agent, "_budget", None)
+        # Skip the history lookup on ordinary, unbudgeted work.
+        capture = budget is not None or read_probe(code)
+        start = len(runtime.event_manager.keys()) if capture else 0
         result = await super()._process_guarded_tool_call(
             tool_call, runtime, builtins, session, call, return_type, llm_response_id
         )
-        if guard is None or (result and result.completed):
+        if not capture or (result and result.completed):
+            guard.reset()
             return result
-        action, args = self._loop_guard_action(tool_call)
-        code = args.get("code") if isinstance(args, dict) else None
         failed, output = self._tool_call_outcome(runtime, tool_call.id, start)
-        budget = getattr(runtime.agent, "_budget", None)
         if budget and output.strip():
             budget._progress = output[:1000]
-        count = guard.observe(code if isinstance(code, str) else "", output, failed)
+        count = guard.observe(code, output, failed)
         if count < 3:
             return result
         message = (

@@ -82,10 +82,17 @@ class ReadGuard:
     count: int = 0
 
     def observe(self, code: str, outcome: str, failed: bool) -> int:
-        key = None if failed or not read_probe(code) else (code, outcome)
-        self.count = (self.count + 1 if key == self.previous else 1) if key else 0
+        if failed or not read_probe(code):
+            self.reset()
+            return 0
+        key = (code, outcome)
+        self.count = self.count + 1 if key == self.previous else 1
         self.previous = key
         return self.count
+
+    def reset(self) -> None:
+        self.previous = None
+        self.count = 0
 
 
 current_guard: contextvars.ContextVar[ReadGuard | None] = contextvars.ContextVar(
