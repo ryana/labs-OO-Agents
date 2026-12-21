@@ -61,7 +61,7 @@ with hidden:
     from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
     from nooa.storage.markers import nosnapshot
-    from nooa.strategies.codeact import current_cell_tag
+    from nooa.strategies.codeact import _ToolCallsResult, current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
     from nooa.tools.shell_lifecycle import shell_service_scope
@@ -76,6 +76,7 @@ with hidden:
     )
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
+    from nooa_atom.agent.read_guard import ReadGuard, current_guard
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
 
@@ -289,6 +290,8 @@ class AtomCodeAct(CodeActV2):
             # finishes with a TaskResult, so return_result validates against
             # that union and the strategy's hints name it.
             call.return_type = contract.return_type
+        worker = contract is not None and runtime.agent._turn_policy == "child"
+        tokens.append((current_guard, current_guard.set(ReadGuard() if worker else None)))
         try:
             result = await super().execute(runtime, call)
         finally:
@@ -303,6 +306,56 @@ class AtomCodeAct(CodeActV2):
         ):
             runtime.agent._reflection_candidate = (result, call.id, call.task_tag)
         return result
+
+    async def _process_guarded_tool_call(
+        self,
+        tool_call: Any,
+        runtime: Any,
+        builtins: dict[str, Any],
+        session: Any,
+        call: Any,
+        return_type: Any,
+        llm_response_id: str | None,
+    ) -> _ToolCallsResult | None:
+        guard = current_guard.get()
+        start = len(runtime.event_manager.keys()) if guard else 0
+        result = await super()._process_guarded_tool_call(
+            tool_call, runtime, builtins, session, call, return_type, llm_response_id
+        )
+        if guard is None or (result and result.completed):
+            return result
+        action, args = self._loop_guard_action(tool_call)
+        code = args.get("code") if isinstance(args, dict) else None
+        failed, output = self._tool_call_outcome(runtime, tool_call.id, start)
+        count = guard.observe(code if isinstance(code, str) else "", output, failed)
+        if count < 3:
+            return result
+        message = (
+            f"Same read returned unchanged output {count} times: {code[:240]}. "
+            "What do you expect to change? Wait for a job with "
+            "await self.jobs.wait_any(timeout=30) or use await asyncio.sleep(10) "
+            "before checking again."
+        )
+        self._record_loop_guard(
+            runtime,
+            message,
+            kind="nudged" if count == 3 else "stopped",
+            tool_call=tool_call,
+            repeats=count,
+            action=action,
+            window=4,
+        )
+        if count == 3:
+            return result
+        return _ToolCallsResult(
+            completed=True,
+            final_value=TaskResult(
+                solution_description="Paused after repeated reads. Work is incomplete.",
+                evidence=output[:500],
+                how_to_verify="Check the dependency and resume or redirect.",
+                report=f"Paused worker. {message} Send new instructions or relaunch when ready.",
+            ),
+        )
 
     def _extract_module_context(
         self, agent_module: types.ModuleType, agent: Any | None = None

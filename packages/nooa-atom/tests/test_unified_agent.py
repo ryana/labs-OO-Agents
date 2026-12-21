@@ -1360,3 +1360,46 @@ async def test_a_module_not_found_error_points_at_the_task_python_and_is_counted
     [attrs] = [a for a in flushed if "harness.atom.module_not_found_hint.count" in a]
     assert attrs["harness.atom.module_not_found_hint.count"] == 1
     assert attrs["harness.atom.module_not_found_hint.modules"] == ["no_such_task_pkg_xyz"]
+
+
+async def test_unchanged_worker_reads_pause_and_report_once(registry, options, models):
+    models.scripts[None] = [
+        cell(
+            "job = self.jobs.launch(Subagent().run('read'), name='probe')\n"
+            "return_result(Done(explanation=(await job).report))"
+        )
+    ]
+    (options.workspace / "log").write_text("line\n")
+    models.scripts["probe"] = [
+        cell("print((await Shell().run('wc -l log')).stdout)") for _ in range(4)
+    ]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("check"), TIMEOUT)
+    assert "Paused worker" in result.explanation
+    assert "4 times" in result.explanation and "wc -l log" in result.explanation
+    assert "What do you expect to change?" in _prompt(models, "probe", 3)
+    assert "What do you expect to change?" not in _prompt(models, "probe", 2)
+    assert len(models.llms["probe"].calls) == 4
+    assert len(models.llms[None].calls) == 1
+
+
+def test_read_guard_resets_and_excludes_side_effects():
+    from nooa_atom.agent.read_guard import ReadGuard
+
+    first, second = ReadGuard(), ReadGuard()
+    read = "r = await sh.run('tail -n 5 log')\nprint(r.stdout)"
+    assert [first.observe(read, "a", False) for _ in range(3)] == [1, 2, 3]
+    assert second.observe(read, "a", False) == 1
+    assert first.observe(read, "b", False) == 1
+    assert first.observe("print(open('log').read())", "b", False) == 1
+    assert first.observe(read, "b", True) == 0
+    for code in (
+        "await asyncio.sleep(10)",
+        "await sh.run('cat log > copy')",
+        "open('log', 'w').write('a')",
+        "print(open('log', 'w').read())",
+        "await sh.run('wc log; touch file')",
+        "print(open('log').read()); save()",
+    ):
+        assert first.observe(code, "a", False) == 0
+        assert first.observe(read, "a", False) == 1
