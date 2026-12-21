@@ -3,6 +3,7 @@
 """``Shell`` work under the ``WorkManager``: real bash, one-shot and persistent."""
 
 import asyncio
+import base64
 import contextlib
 import os
 import shutil
@@ -54,6 +55,8 @@ async def test_completed_shell_job_repr_shows_exit_code(manager, tmp_path, code)
 async def test_one_shot_timeout(manager):
     r = await manager.launch(Shell().run("sleep 30; echo never", timeout=0.3))
     assert (r.returncode, r.timed_out, r.stdout) == (124, True, "")
+    with pytest.raises(OSError, match="unfinished"):
+        r.read_stdout_bytes()
     # The result says how to go on: a larger timeout=, or the background.
     assert "[timed out after 0.3 s: pass a larger timeout= for a longer command" in r.stderr
     assert "self.jobs.launch(sh.run(cmd, timeout=...), name=...)]" in r.stderr
@@ -90,6 +93,42 @@ async def test_output_up_to_1_mib_is_whole_in_the_result(tmp_path):
     (tmp_path / "o").write_text(exact)
     r = await Shell(tmp_path).run(f"cat {tmp_path / 'o'}")
     assert r.stdout == exact and r.stdout_path is None
+    assert r.stdout_size == 1_048_576 and not r.stdout_truncated
+    assert r.read_stdout_bytes() == exact.encode()
+
+
+@pytest.mark.parametrize("data", [b"", bytes(range(256)), "漢字🚀".encode()])
+async def test_short_stdout_preserves_original_bytes(tmp_path, data):
+    (tmp_path / "data").write_bytes(data)
+    async with Shell(tmp_path) as sh:
+        r = await sh.run("cat data")
+    assert r.stdout_size == len(data) and not r.stdout_truncated
+    assert r.stdout == data.decode("utf-8", errors="replace")
+    assert r.read_stdout_bytes() == data
+
+
+async def test_base64_reads_complete_stdout_or_fails_if_file_is_lost(tmp_path):
+    raw = b"\xff" * 800_000
+    encoded = base64.b64encode(raw)
+    (tmp_path / "frame.b64").write_bytes(encoded)
+    async with Shell(tmp_path) as sh:
+        r = await sh.run("cat frame.b64")
+        assert r.stdout_truncated and r.stdout_size == len(encoded)
+        assert "bytes omitted" in r.stdout and r.stdout_path
+        assert base64.b64decode(r.read_stdout_bytes(), validate=True) == raw
+        Path(r.stdout_path).write_bytes(b"x")
+        with pytest.raises(OSError, match="changed size"):
+            r.read_stdout_bytes()
+    with pytest.raises(FileNotFoundError):
+        r.read_stdout_bytes()
+
+
+async def test_cut_stdout_without_retention_cannot_be_read(tmp_path):
+    async with Shell(tmp_path, max_output=0) as sh:
+        r = await sh.run("head -c 1048577 /dev/zero")
+        assert r.stdout_truncated and r.stdout_size == 1_048_577 and r.stdout_path is None
+        with pytest.raises(OSError, match="not retained"):
+            r.read_stdout_bytes()
 
 
 async def test_multibyte_text_split_across_reads_stays_whole(tmp_path):
@@ -109,6 +148,7 @@ async def test_one_line_over_the_limit_is_cut_and_kept_byte_exact(tmp_path):
     (tmp_path / "o").write_bytes(data)
     r = await Shell(tmp_path).run(f"cat {tmp_path / 'o'}")
     assert r.stdout_path and Path(r.stdout_path).read_bytes() == data
+    assert r.read_stdout_bytes() == data
     assert f"bytes omitted; full output: {r.stdout_path}]" in r.stdout
 
 
@@ -136,6 +176,8 @@ async def test_direct_run_output_limit_marker():
     sh = Shell(max_output=1000)
     r = await sh.run("head -c 2000000 /dev/zero | tr '\\0' a")
     assert r.stdout_path and Path(r.stdout_path).stat().st_size == 1000
+    with pytest.raises(OSError, match="Only 1000 of 2000000"):
+        r.read_stdout_bytes()
     assert f"; {r.stdout_path} holds the first 1,000 of 2,000,000 bytes]" in r.stdout
     await sh.aclose()
     assert not Path(r.stdout_path).exists()
@@ -1801,6 +1843,8 @@ async def test_a_background_writer_cut_after_the_result_leaves_no_unnamed_file(t
     try:
         r = await sh.run("(sleep 2; head -c 1100000 /dev/zero | tr '\\0' a) & echo started")
         assert (r.stdout, r.stdout_path) == ("started\n", None)
+        with pytest.raises(OSError, match="unfinished"):
+            r.read_stdout_bytes()
         folder = sh._overflow
         assert folder is not None
         for _ in range(100):  # the writer ends; its pump closes the capture
