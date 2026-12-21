@@ -665,7 +665,9 @@ r = await sh.run("cd src && make")  # wait for it
 job = self.jobs.launch(sh.run("make"), name="build", progress=Throttle(seconds=5))  # background
 job.set_progress(None)  # quiet again
 self.jobs.after(600, lambda: "Check the training loss.")  # done value: the reminder
-self.jobs.every(60, self.check_status, name="poll")  # items: each return value
+# Await one job directly. To continue in this cell on any update:
+event = await self.jobs.wait_any(timeout=120)  # JobEvent or None on timeout/idle
+# Avoid polling status, files or processes in short loops.
 self.jobs.launch(sh.run("pytest -q"), name="tests")
 job = self.jobs.launch(Shell(), name="sh")
 r = await job.send("make")

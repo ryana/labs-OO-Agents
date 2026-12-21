@@ -1048,3 +1048,54 @@ async def test_every_can_be_read_with_async_for(setup):
             break
     assert seen == [1, 2, 3]
     await job.cancel()
+
+
+async def test_wait_any_handles_items_results_and_idle(setup):
+    manager, queue = setup
+    gate = asyncio.Event()
+
+    async def task():
+        emit("report")
+        await gate.wait()
+        return 17
+
+    assert await manager.wait_any() is None
+    slow = manager.launch(task(), name="slow")
+    event = await manager.wait_any(timeout=1)
+    assert (event.kind, event.name, event.value) == ("item", "slow", "report")
+    manager.launch(asyncio.sleep(0, "ok"), name="fast")
+    assert (await manager.wait_any(timeout=1)).value == "ok"
+    assert slow.status == "running"
+    gate.set()
+    await settle()
+    assert (await manager.wait_any(timeout=0)).value == 17
+    assert await manager.wait_any() is None
+    assert await slow == 17
+    assert not queue.snapshot()
+
+
+async def test_wait_any_cancellation_timeout_and_two_receivers(setup):
+    manager, queue = setup
+    gate = asyncio.Event()
+    jobs = [manager.launch(gate.wait(), name=name) for name in ("one", "two")]
+    assert await manager.wait_any(timeout=0.001) is None
+    pending = asyncio.create_task(manager.wait_any())
+    await settle()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    waiters = [asyncio.create_task(manager.wait_any(1)) for _ in jobs]
+    await settle()
+    gate.set()
+    assert {event.name for event in await asyncio.gather(*waiters)} == {"one", "two"}
+    assert not queue.snapshot()
+
+
+async def test_wait_any_respects_direct_wait_and_idle_resource(setup):
+    manager, _ = setup
+    manager.launch(Toy(), name="idle")
+    job = manager.launch(asyncio.sleep(0.01, 42))
+    waiter = asyncio.ensure_future(job)
+    await settle()
+    assert await asyncio.wait_for(manager.wait_any(), 1) is None
+    assert await waiter == 42

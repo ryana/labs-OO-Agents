@@ -763,7 +763,7 @@ class Job:
                 return
         event = JobEvent(self.name, self.id, "item", value, dropped=carried)
         self._progress_events.add(event)
-        self._manager._outbox.put(event)
+        self._manager._publish(event)
         self._dropped = 0
         self._unread.append(event)
         if callable(getattr(value, "_merge", None)):
@@ -798,7 +798,7 @@ class Job:
                     self.progress_dropped += 1
         event = JobEvent(self.name, self.id, "item", value, dropped=self._dropped)
         self._dropped = 0
-        outbox.put(event)
+        self._manager._publish(event)
         self._unread.append(event)
 
     def _finish(self, kind: EventKind, value: Any) -> None:
@@ -848,7 +848,7 @@ class Job:
     def _queue_final(self) -> None:
         if self._silent or self._final is None or self._queued_final is not None:
             return
-        self._manager._outbox.put(self._final)  # if this raises, nothing claims it was queued
+        self._manager._publish(self._final)  # if this raises, nothing claims it was queued
         self._queued_final = self._final
 
     async def _wait(self) -> Any:
@@ -1085,6 +1085,7 @@ class WorkManager:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{label} must be a whole number of at least 1, got {value!r}")
         self._outbox = outbox
+        self._delivery = asyncio.Event()
         self._scratch_parent = Path(scratch) if scratch is not None else None
         self._scratch_root: tuple[Path, int, int] | None = None
         self.keep = keep
@@ -1179,6 +1180,36 @@ class WorkManager:
         """Running and remembered finished jobs, oldest first."""
         return sorted({*self._live.values(), *self._history}, key=lambda job: job.id)
 
+    def _publish(self, event: JobEvent) -> None:
+        self._outbox.put(event)
+        self._delivery.set()
+
+    async def wait_any(self, timeout: float | None = None) -> JobEvent | None:
+        """Take the next unclaimed item, result, failure or cancellation. None on timeout or idle.
+
+        The timeout is in seconds. Cancelling this wait leaves jobs and unread events alone.
+        """
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and nonnegative")
+        snapshot = getattr(self._outbox, "snapshot", None)
+        if not callable(snapshot):
+            raise TypeError("wait_any requires an outbox with snapshot()")
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    # Inspect and claim without yielding. Existing awaits/readers have
+                    # priority because their deliveries never enter the outbox.
+                    self._delivery.clear()
+                    for event in snapshot():
+                        if isinstance(event, JobEvent) and self._outbox.remove(event):
+                            return event
+                    # Requests on a persistent resource are jobs in their own right.
+                    if not any(job._kind != "resource" for job in self._live.values()):
+                        return None
+                    await self._delivery.wait()
+        except TimeoutError:
+            return None
+
     def running(self) -> list[Job]:
         """Jobs still running, resources included."""
         return sorted(self._live.values(), key=lambda job: job.id)
@@ -1263,6 +1294,7 @@ class WorkManager:
                 pass
 
     def _finished(self, job: Job) -> None:
+        self._delivery.set()  # A direct await or reader may have taken the last result.
         self._live.pop(job.id, None)
         self._history.append(job)
         self._changed()

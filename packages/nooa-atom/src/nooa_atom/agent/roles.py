@@ -83,7 +83,10 @@ _UNATTENDED = (
     "Nobody can answer questions, and self.message() reaches nobody: the result is what gets "
     'read. The task is notification["user_messages"]; its data is '
     f'notification.get("context", []). End with return_result({_REPORT}), also when blocked (say what '
-    f"blocked you). {_SETTLE}"
+    f"blocked you). {_SETTLE} "
+    "When only background work remains, return_result(Waiting(on=[job.name], "
+    "explanation='waiting for work')). List the pending job names. This suspends "
+    "your turn and resumes the assignment when a job delivers an event."
 )
 _UNATTENDED_WAITING_FIX = "Launch or send the work first, or finish with TaskResult."
 
