@@ -64,6 +64,7 @@ from . import replay_state, response_parts, response_stream
 from .admission import _current_admission_controller, _run_admitted_attempt
 from .errors import EmptyContentError
 from .http_config import HttpConfig
+from .image_previews import ImageLimits, preview_images
 from .limits import REPLY_CAP_KEYS, ContextLimits
 from .reasoning import ReasoningConfig, apply_reasoning_level
 from .retry import _calculate_delay, _is_retryable_error, sync_retry, with_retry
@@ -1432,6 +1433,7 @@ class UnifiedLLM(ABC):
         reasoning_default: str | None = None,
         reasoning_level: str | None = None,
         media_inputs: list[MediaInput] | tuple[MediaInput, ...] | None = None,
+        image_limits: ImageLimits | dict[str, int] | None = None,
         context_window: int | None = None,
         **config,
     ):
@@ -1450,6 +1452,7 @@ class UnifiedLLM(ABC):
             self._reasoning_config.settings(reasoning_level)
         self.reasoning_level = reasoning_level
         self.media_inputs = validate_media_inputs(media_inputs)
+        self.image_limits = ImageLimits.model_validate(image_limits) if image_limits else None
         # Attachment occurrences the current connection rejected; reset when
         # a request goes to another model or endpoint.
         self._media_exclusions: tuple[tuple[Any, ...] | None, set[Any]] = (None, set())
@@ -1572,7 +1575,10 @@ class UnifiedLLM(ABC):
         # The retry layer reads which kinds this request really sends.
         sent = media_occurrences(messages, enabled, audio_formats)
         sent_media_kinds.set(frozenset(kind for kind, key in sent if key not in excluded))
-        return filter_media_messages(messages, enabled, excluded, audio_formats)
+        filtered = filter_media_messages(messages, enabled, excluded, audio_formats)
+        if self.image_limits and "image" in enabled:
+            return preview_images(filtered, self.image_limits)
+        return filtered
 
     def _record_unsendable_media(
         self, messages, enabled, audio_formats=INPUT_AUDIO_FORMATS
