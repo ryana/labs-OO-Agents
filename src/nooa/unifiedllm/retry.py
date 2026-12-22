@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 from nooa.unifiedllm.admission import AdmissionError
 from nooa.unifiedllm.errors import EmptyContentError
 from nooa.unifiedllm.media_inputs import _http_status, rejected_media_kinds, sent_media_kinds
+from nooa.unifiedllm.request_size import aggregate_rejection
 from nooa.unifiedllm.retry_config import RetryConfig
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,8 @@ def is_permanent_rejection(error: Exception) -> bool:
     Preserve the exception (including provider body and status) through CodeAct.
     A transient endpoint exhausting its retry budget is a different outcome.
     """
+    if aggregate_rejection(error):
+        return True
     status = _http_status(error)
     if status is None:
         status = getattr(getattr(error, "response", None), "status_code", None)
@@ -170,7 +173,7 @@ def _is_retryable_error(error: Exception, config: RetryConfig) -> tuple[bool, bo
     # immediately rejoin the same queue, a call-cap rejection cannot succeed,
     # and a controller outage should not be mistaken for a provider outage.
     # A higher-level workflow may still retry later if appropriate.
-    if isinstance(error, AdmissionError):
+    if isinstance(error, AdmissionError) or aggregate_rejection(error):
         return False, False
 
     # Check for empty content error (if enabled)

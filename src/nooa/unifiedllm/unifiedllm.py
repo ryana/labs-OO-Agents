@@ -67,6 +67,7 @@ from .http_config import HttpConfig
 from .image_previews import ImageLimits, preview_images
 from .limits import REPLY_CAP_KEYS, ContextLimits
 from .reasoning import ReasoningConfig, apply_reasoning_level
+from .request_size import RequestBudget, aggregate_rejection
 from .retry import _calculate_delay, _is_retryable_error, sync_retry, with_retry
 from .retry_config import RetryConfig
 from .structured_output import (
@@ -1458,6 +1459,7 @@ class UnifiedLLM(ABC):
         self._media_exclusions: tuple[tuple[Any, ...] | None, set[Any]] = (None, set())
         # Attachment occurrences already counted as media_unsendable.
         self._unsendable_reported: set[Any] = set()
+        self._request_limits: dict[tuple, int] = {}
         self.model = model
         self.config = config
         self._context_window = context_window
@@ -1623,6 +1625,8 @@ class UnifiedLLM(ABC):
         (``rejected_media_kinds``) nor eligible for the general fallback
         (``_media_fallback_eligible``).
         """
+        if aggregate_rejection(exc):
+            return None  # never follow a byte rejection with a generic media probe
         budget = self._media_recovery_attempts()
         if budget <= 0:
             return None
@@ -3392,19 +3396,19 @@ class CompletionClient(UnifiedLLM):
 
             return raw_response
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                sync_retry(_make_call, config=self._endpoint_retry_config())
+                sync_retry(lambda: budget.send(_make_call), config=self._endpoint_retry_config())
                 if self.retry_config
-                else _make_call()
+                else budget.send(_make_call)
             )
 
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
             _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                effective_model, api_params["messages"], usage, tools=api_params.get("tools")
             )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
@@ -3532,19 +3536,21 @@ class CompletionClient(UnifiedLLM):
 
             return raw_response
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                await with_retry(_make_call, config=self._endpoint_retry_config())
+                await with_retry(
+                    lambda: budget.asend(_make_call), config=self._endpoint_retry_config()
+                )
                 if self.retry_config
-                else await _make_call()
+                else await budget.asend(_make_call)
             )
 
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
             _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                effective_model, api_params["messages"], usage, tools=api_params.get("tools")
             )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
@@ -3818,19 +3824,20 @@ class ResponsesClient(UnifiedLLM):
             raw = litellm.responses(**api_params)
             return response_stream.collect(raw, deadline) if api_params.get("stream") else raw
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                sync_retry(_make_call, config=self._endpoint_retry_config())
+                sync_retry(lambda: budget.send(_make_call), config=self._endpoint_retry_config())
                 if self.retry_config
-                else _make_call()
+                else budget.send(_make_call)
             )
 
         usage = _extract_usage(raw_response)
         if usage:
             _update_token_calibration(
                 effective_model,
-                input_messages,
+                # Calibration adds the leading developer instructions separately.
+                api_params["input"][1:] if instructions else api_params["input"],
                 usage,
                 tools=api_params.get("tools"),
                 instructions=_calibration_instructions(api_params, instructions),
@@ -3923,19 +3930,22 @@ class ResponsesClient(UnifiedLLM):
                 request_timeout=self._http_config.request_timeout,
             )
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                await with_retry(_make_call, config=self._endpoint_retry_config())
+                await with_retry(
+                    lambda: budget.asend(_make_call), config=self._endpoint_retry_config()
+                )
                 if self.retry_config
-                else await _make_call()
+                else await budget.asend(_make_call)
             )
 
         usage = _extract_usage(raw_response)
         if usage:
             _update_token_calibration(
                 effective_model,
-                input_messages,
+                # Calibration adds the leading developer instructions separately.
+                api_params["input"][1:] if instructions else api_params["input"],
                 usage,
                 tools=api_params.get("tools"),
                 instructions=_calibration_instructions(api_params, instructions),
