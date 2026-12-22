@@ -1459,7 +1459,7 @@ class UnifiedLLM(ABC):
         self._media_exclusions: tuple[tuple[Any, ...] | None, set[Any]] = (None, set())
         # Attachment occurrences already counted as media_unsendable.
         self._unsendable_reported: set[Any] = set()
-        self._request_limits: dict[tuple, int] = {}
+        self._request_limits: dict[tuple, tuple[int, int]] = {}
         self.model = model
         self.config = config
         self._context_window = context_window

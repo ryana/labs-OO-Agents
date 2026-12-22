@@ -39,6 +39,13 @@ _TRANSPORT = {
 
 def _body(exc):
     body = getattr(exc, "body", None)
+    if body is None:
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) in (400, 413, 422):
+            try:
+                body = response.json()
+            except (ValueError, AttributeError, RuntimeError):
+                pass
     if isinstance(body, dict):
         error = body.get("error", body)
         if isinstance(error, dict):
@@ -68,7 +75,7 @@ def byte_limit(exc):
             return limit
     match = re.search(
         r"(?:limit(?:ed)?|max(?:imum)?|exceeds?|up to|larger than|allowed)\D{0,48}([\d,]+(?:\.\d+)?)\s*(bytes|[kmg]i?b|b)\b",
-        _error_texts(exc),
+        _error_texts(exc) + " " + str(body.get("message", "")).lower(),
     )
     if match:
         return int(Decimal(match[1].replace(",", "")) * _UNITS[match[2]])
@@ -106,12 +113,12 @@ class RequestBudget:
         )
         self.retried = False
         if self.key in limits:
-            self._reduce(limits[self.key])
+            self._reduce(*limits[self.key])
 
-    def _reduce(self, limit, original=None):
+    def _reduce(self, limit, overhead, original=None):
         items = self.params[self.slot]
         try:
-            before = _request_size(self.params)
+            before = _request_size(self.params) + overhead
         except (ValueError, TypeError) as exc:
             if original is not None:
                 original.add_note("Unable to measure request safely")
@@ -148,7 +155,7 @@ class RequestBudget:
             return [image]
 
         reduced = project_images(items[:newest], replace) + items[newest:]
-        after = _request_size({**self.params, self.slot: reduced})
+        after = _request_size({**self.params, self.slot: reduced}) + overhead
         message = (
             f"Request bytes {before} -> {after}, limit {limit if limit is not None else 'unknown'}, "
             f"older inline images {count} -> {count - removed}"
@@ -167,9 +174,17 @@ class RequestBudget:
             return False
         self.retried = True
         limit = byte_limit(exc)
+        # Prefer the wire measurement if the SDK exposes it. Keep a
+        # conservative allowance for provider framing on subsequent turns.
+        overhead = 0
+        try:
+            wire = int(exc.request.headers["content-length"])
+            overhead = max(0, wire - _request_size(self.params))
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+            pass
         if limit:
-            self.limits[self.key] = limit
-        self._reduce(limit, exc)
+            self.limits[self.key] = (limit, overhead)
+        self._reduce(limit, overhead, exc)
         return True
 
     def send(self, call):

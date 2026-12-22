@@ -128,3 +128,33 @@ def test_only_one_smaller_retry_and_no_text_retry(monkeypatch):
             client.call([{"role": "user", "content": "unchanged"}])
         assert len(calls) == 3
         assert "Cannot fit" in exc.value.__notes__[0]
+
+
+def test_request_framing_and_route_isolation():
+    import httpx
+
+    from nooa.unifiedllm.request_size import RequestBudget
+
+    limits = {}
+
+    def request():
+        return {
+            "model": "example",
+            "messages": [
+                {"role": "user", "content": [image("blue")]},
+                {"role": "user", "content": "newest"},
+            ],
+        }
+
+    rejected = request()
+    budget = RequestBudget(rejected, limits)
+    wire = httpx.Request("POST", "https://example.invalid", content=b"x" * 5000)
+    response = httpx.Response(413, request=wire, json={"error": {"max_request_bytes": 4096}})
+    assert budget.recover(httpx.HTTPStatusError("too large", request=wire, response=response))
+    assert "base64" not in str(rejected)
+    later = request()
+    RequestBudget(later, limits)
+    assert later == rejected
+    other = request() | {"api_base": "https://other.invalid"}
+    RequestBudget(other, limits)
+    assert "base64" in str(other)
