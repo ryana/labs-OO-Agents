@@ -60,7 +60,7 @@ from nooa.unifiedllm.media_inputs import (
     validate_media_inputs,
 )
 
-from . import replay_state, response_parts
+from . import replay_state, response_parts, response_stream
 from .admission import _current_admission_controller, _run_admitted_attempt
 from .errors import EmptyContentError
 from .http_config import HttpConfig
@@ -2451,6 +2451,7 @@ async def _run_async_provider_call[T](
     call: Callable[[], Coroutine[Any, Any, T]],
     *,
     request_timeout: float | None,
+    cancel_stream: bool = False,
 ) -> T:
     """Run one provider attempt, holding admission through its actual exit.
 
@@ -2465,11 +2466,15 @@ async def _run_async_provider_call[T](
     """
     admission_controller = _current_admission_controller()
     if admission_controller is None:
-        return await _await_provider_task(asyncio.create_task(call()), request_timeout)
+        return await _await_provider_task(
+            asyncio.create_task(call()), request_timeout, cancel_stream
+        )
 
     permit = await admission_controller.acquire(_record_admission_observation)
     if permit is None:
-        return await _await_provider_task(asyncio.create_task(call()), request_timeout)
+        return await _await_provider_task(
+            asyncio.create_task(call()), request_timeout, cancel_stream
+        )
 
     try:
         task = asyncio.create_task(_run_admitted_attempt(call, permit))
@@ -2477,16 +2482,23 @@ async def _run_async_provider_call[T](
         permit.release()
         raise
 
-    return await _await_provider_task(task, request_timeout)
+    return await _await_provider_task(task, request_timeout, cancel_stream)
 
 
-async def _await_provider_task[T](task: asyncio.Task[T], request_timeout: float | None) -> T:
+async def _await_provider_task[T](
+    task: asyncio.Task[T], request_timeout: float | None, cancel_stream: bool = False
+) -> T:
     """Await a shielded provider task, bounded by ``request_timeout`` if set.
 
     The deadline is armed on the task, not on this await, so it still fires
     after the caller cancels. A caller cancel raises CancelledError, even when
     it lands with the deadline.
     """
+    if cancel_stream:
+        # This attempt owns its iterator. Propagate cancellation so its
+        # finally block releases the connection before giving up the permit.
+        async with asyncio.timeout(request_timeout):
+            return await task
     task.add_done_callback(_consume_async_provider_result)
     if request_timeout is None:
         return await asyncio.shield(task)
@@ -3795,7 +3807,10 @@ class ResponsesClient(UnifiedLLM):
             api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
         def _make_call():
-            return cast("litellm.ResponsesAPIResponse", litellm.responses(**api_params))
+            timeout = self._http_config.request_timeout
+            deadline = None if timeout is None else time.monotonic() + timeout
+            raw = litellm.responses(**api_params)
+            return response_stream.collect(raw, deadline) if api_params.get("stream") else raw
 
         # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
@@ -3893,10 +3908,12 @@ class ResponsesClient(UnifiedLLM):
 
         async def _make_call():
             async def call_provider():
-                return cast("litellm.ResponsesAPIResponse", await litellm.aresponses(**api_params))
+                raw = await litellm.aresponses(**api_params)
+                return await response_stream.acollect(raw) if api_params.get("stream") else raw
 
             return await _run_async_provider_call(
                 call_provider,
+                cancel_stream=bool(api_params.get("stream")),
                 request_timeout=self._http_config.request_timeout,
             )
 
@@ -3947,9 +3964,8 @@ class ResponsesClient(UnifiedLLM):
             finish_reason=_map_responses_finish_reason(raw_response),
             provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
-        if response.refused:
-            # A refusal is not JSON: return it so callers see the refusal
-            # instead of a structured-output parse error.
+        if response.refused or response.finish_reason in ("error", "length"):
+            # Preserve provider errors and incomplete output through structured calls.
             return response
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)
