@@ -140,6 +140,25 @@ def _calculate_delay(
     return delay
 
 
+def is_permanent_rejection(error: Exception) -> bool:
+    """Only positive evidence of a permanent rejection, after client recovery.
+
+    Preserve the exception (including provider body and status) through CodeAct.
+    A transient endpoint exhausting its retry budget is a different outcome.
+    """
+    status = _http_status(error)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status not in {408, 409, 425, 429}
+    return getattr(error, "code", None) in {
+        "unsupported_parameter",
+        "invalid_api_key",
+        "request_too_large",
+        "invalid_request_error",
+    } or type(error).__name__ in {"UnsupportedParamsError", "UnsupportedParameterError"}
+
+
 def _is_retryable_error(error: Exception, config: RetryConfig) -> tuple[bool, bool]:
     """
     Check if an error is retryable.

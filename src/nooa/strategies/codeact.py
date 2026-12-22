@@ -104,6 +104,7 @@ from nooa.unifiedllm import (
     Tool,
     ToolCall,
 )
+from nooa.unifiedllm.retry import is_permanent_rejection
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import CodeActConfig
@@ -1261,10 +1262,12 @@ Standard Python builtins and agent instance (`self`) are available."""
                     raise
 
                 except Exception as e:
-                    # LLM API errors (rate limits, connection errors, timeouts, etc.)
-                    # Note: unifiedllm already has retry logic with exponential backoff
-                    # for 429, 500, 502, 503, 504 errors. This handles cases where
-                    # all retries are exhausted or the error is not retryable.
+                    # Any applicable client and runtime recoveries have run.
+                    # Adding an Error event cannot fix a permanent rejection.
+                    if is_permanent_rejection(e):
+                        turn_state.is_final = True
+                        write_back_session_locals(call)
+                        raise
                     # Only consecutive failures count: a transient endpoint error
                     # followed by a successful call must not eat into the budget
                     # for the rest of a long turn.
