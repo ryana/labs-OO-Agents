@@ -130,3 +130,28 @@ async def test_stream_released(monkeypatch, cancel):
         with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
             await task
         assert closed.is_set()
+
+
+def test_sync_deadline_closes_blocked_http_response(monkeypatch):
+    import threading
+
+    closed = threading.Event()
+
+    class Blocked:
+        response = SimpleNamespace(close=closed.set)
+
+        def __iter__(self):
+            assert closed.wait(2)
+            return iter(())
+
+    monkeypatch.setattr(litellm, "responses", Mock(return_value=Blocked()))
+    with ResponsesClient(
+        "openai/test",
+        api_key="test",
+        stream=True,
+        retry_config=NO_RETRY,
+        http_config=HttpConfig(request_timeout=0.05),
+    ) as client:
+        with pytest.raises(TimeoutError):
+            client.call(MESSAGES)
+    assert closed.is_set()

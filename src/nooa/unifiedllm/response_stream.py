@@ -3,6 +3,7 @@
 """Consume Responses events inside a single provider attempt."""
 
 import inspect
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +45,23 @@ def _terminal(event: Any) -> Any:
 def collect(stream, deadline: float | None):
     if hasattr(stream, "output"):
         return stream
+    # LiteLLM holds the HTTP response on the iterator. Close a blocked
+    # transport on deadline as well as checking between streamed events.
+    close = getattr(stream, "close", None) or getattr(
+        getattr(stream, "response", None), "close", None
+    )
+    timer = None
+    expired = False
+
+    def expire():
+        nonlocal expired
+        expired = True
+        close()
+
+    if deadline is not None and close and not inspect.isgenerator(stream):
+        timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+        timer.daemon = True
+        timer.start()
     try:
         for event in stream:
             if deadline is not None and time.monotonic() >= deadline:
@@ -51,12 +69,15 @@ def collect(stream, deadline: float | None):
             if (response := _terminal(event)) is not None:
                 return response
         raise ConnectionError("Responses stream closed before a terminal event")
+    except Exception as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Responses stream exceeded request_timeout") from exc
+        raise
     finally:
-        # LiteLLM's streaming iterator holds the raw HTTP response in .response.
-        close = getattr(stream, "close", None) or getattr(
-            getattr(stream, "response", None), "close", None
-        )
-        if close:
+        if timer:
+            timer.cancel()
+            timer.join()
+        if close and not expired:
             close()
 
 
