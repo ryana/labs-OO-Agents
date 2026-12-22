@@ -1928,3 +1928,23 @@ def test_deadline_note_quotes_atom_limits_deadline_command_chars():
     finally:
         _current_configs_var.reset(token)
     assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note
+
+
+async def test_multiline_tool_example(tmp_path):
+    import ast
+
+    from nooa_atom.agent.agent import AtomCodeAct
+
+    tool = AtomCodeAct()._build_execute_python_tool()
+    assert tool.description.count("For multiline code") == 1
+    example = "sh = Shell()" + tool.description.rsplit("sh = Shell()", 1)[1]
+    (tmp_path / "example.py").touch()
+    extra = r"""print("don't", 'say "hello"', "$HOME", "a\nb")"""
+    for code, expected in [
+        (example, "example.py\n"),
+        (example.replace("print(path.name)", extra), """don't say "hello" $HOME a\nb\n"""),
+    ]:
+        env = {"Shell": lambda: Shell(tmp_path)}
+        await eval(compile(code, "<example>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), env)
+        assert env["r"].returncode == 0
+        assert env["r"].stdout == expected

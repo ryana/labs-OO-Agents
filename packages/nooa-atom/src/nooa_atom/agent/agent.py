@@ -512,6 +512,16 @@ class AtomCodeAct(CodeActV2):
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
         tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        tool.description += """
+
+For multiline code in the task environment, keep the program separate from the shell command. Use Shell.run with stdin instead of embedding a heredoc or python -c in another string. Use the same pattern with bash -s for shell scripts. For example:
+sh = Shell()
+source = r'''from pathlib import Path
+for path in Path(".").glob("*.py"):
+    print(path.name)
+'''
+r = await sh.run("python3 -", stdin=source)
+print(r.stdout, r.stderr)"""
         return tool
 
 
