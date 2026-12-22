@@ -155,4 +155,62 @@ async def test_collapse_keeps_only_complete_active_native_turns(
     assert "trailing live state" in encoded
     assert "nooa_turn" not in encoded
     assert "nooa_cache_boundary" not in encoded
-    assert ("incomplete execution batch" in caplog.text) is (collapse == "result_only")
+    assert "incomplete execution batch" not in caplog.text
+
+
+@pytest.mark.parametrize("summary", [None, "progress"])
+@pytest.mark.parametrize(
+    "start,end,expected", [("22", "46", "21..46"), ("20", "22", "20..25"), ("23", "23", "21..25")]
+)
+def test_collapse_whole_execution_batch(start, end, expected, summary, caplog):
+    from nooa.context_view import replayable
+    from nooa.events import PythonOutput, Task
+    from nooa.llm_types import ToolCall
+    from nooa.runtime.event_manager import EventManager
+
+    em = EventManager()
+    for i in range(20):
+        em.add(Task(prompt=str(i)))
+    turn = LLMResponse(
+        parts=tuple(ToolCall(id=name, name=name, arguments="{}") for name in ("a", "b")),
+        finish_reason="tool_calls",
+    )
+    assert em.add(turn) == "21"
+    for call in turn.tool_calls:
+        em.add(
+            ToolCallEvent(
+                tool_call_id=call.id,
+                name=call.name,
+                arguments={},
+                llm_response_id=turn.id,
+                result=ToolResult(tool_call_id=call.id, content="ok"),
+            )
+        )
+        em.add(PythonOutput(tool_call_id=call.id, execution_count=1, execution_status="complete"))
+    for i in range(26, 48):
+        em.add(Task(prompt=str(i)))
+    assert em.collapse(start, end, summary) == expected
+    assert em[expected].summary_text == summary
+    assert em["23"].tool_call_id == "a"
+    for _ in range(2):
+        history = replayable(em.values())
+        assert history.count(em[expected]) == 1 and em["47"] in history
+        if start != "20":
+            assert em["20"] in history
+        assert turn not in history
+    assert "incomplete execution batch" not in caplog.text
+
+
+def test_collapse_refuses_interleaved_work():
+    from nooa.events import Task
+    from nooa.runtime.event_manager import EventManager
+
+    em = EventManager()
+    turn = _native_turn("openai/gpt-5.6", 1)
+    em.add(turn)
+    em.add(Task(prompt="unrelated"))
+    tag = em.add(_result(turn))
+    before = em.keys()
+    with pytest.raises(ValueError, match="interleaved"):
+        em.collapse(tag, tag)
+    assert em.keys() == before
