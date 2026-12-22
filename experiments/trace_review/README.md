@@ -1,6 +1,6 @@
 # Trace review integration build
 
-Do these five changes reduce wasted worker turns and failed handoffs while
+Do these changes reduce repeated work, invalid requests and failed handoffs while
 preserving task quality? This draft combines the changes for experiments.
 Use the full PR head SHA for a run. The branch tip can move.
 
@@ -11,6 +11,15 @@ Use the full PR head SHA for a run. The branch tip can move.
 | [#5](https://github.com/ryana/labs-OO-Agents/issues/5) | Retry one blocked SQLite event save. Optionally keep headless sessions private until close. | `3d84c98d` |
 | [#6](https://github.com/ryana/labs-OO-Agents/issues/6) | Allow the lead to set a worker budget, including a tool-free final report. | `c5b7106f` |
 | [#7](https://github.com/ryana/labs-OO-Agents/issues/7) | Teach unattended leads to suspend when waiting. Add `await self.jobs.wait_any(timeout=120)` for in-cell updates. | `1c58f0a0`, `a07f9a0e` |
+| [#9](https://github.com/ryana/labs-OO-Agents/issues/9) | Expand archive boundaries to complete tool turns. Reject ambiguous interleaved ranges before any writes. | `a8c0c04c` |
+| [#10](https://github.com/ryana/labs-OO-Agents/issues/10) | Consume synchronous and asynchronous Responses streams with `stream=True`. Preserve terminal status and close on cancellation. | `16cb60a2`, `9706f5fd` |
+| [#11](https://github.com/ryana/labs-OO-Agents/issues/11) | Propagate permanent provider rejections after recovery. Keep transient retries. | `cf6dbce3` |
+| [#12](https://github.com/ryana/labs-OO-Agents/issues/12) | Configure image previews per model and send dimensions with each resized image. | `5ff7436c` |
+| [#13](https://github.com/ryana/labs-OO-Agents/issues/13) | On explicit byte rejections, replace older inline images in the outgoing request. Remember a reported limit for that route. | `27ead4f7`, `c88c318e` |
+| [#14](https://github.com/ryana/labs-OO-Agents/issues/14) | Show multiline Python over stdin once in the tool description. | `58b47723`, `efc80ead` |
+| [#15](https://github.com/ryana/labs-OO-Agents/issues/15) | Show exit codes and timeouts on completed shell jobs. From #16. | `6b8e3cd4` |
+| [#17](https://github.com/ryana/labs-OO-Agents/issues/17) | Read complete shell stdout with `read_stdout_bytes()` and inspect preview truncation. From #18. | `0198c064`, `efc80ead` |
+| [#19](https://github.com/ryana/labs-OO-Agents/issues/19) | Reject completion after a discarded async call and preserve output for selective repair. | `dac04b16`, `dda7749b` |
 
 ## Running a comparison
 
@@ -51,13 +60,26 @@ remaining seconds, whichever comes first. Timeouts are cooperative. Limits
 apply to the worker's own CodeAct requests. An external wrapper must pass
 the options through to opt in.
 
+For a solo comparison, use one lead model with the same task and model settings.
+Record whether the client uses Responses streaming or [image limits](../../docs/media.md#size-and-attachment-limits).
+Both features are opt-in. A solo run does not exercise worker handoffs.
+
+CodeAct checks discarded statements on known async tools before execution. For
+dynamic receivers such as a job alias it tracks discarded coroutine results in
+the running cell. A skipped read or write blocks completion in that cell.
+Review completed actions before repairing missing work. The runtime never
+replays the cell automatically. Passing a coroutine to a scheduler or saving
+it for a later await remains valid. This check does not prove that every
+deferred coroutine eventually ran.
+
 ## Offline checks
 
 From the repository root with the development dependencies installed, run
 
 ```bash
 T=packages/nooa-atom/tests
-uv run pytest -q "$T"/test_{store,session,headless_run,agent_core,child_sessions,background_work,work_manager,unified_agent,atom_prompt_budget,port}.py tests/test_sqlite*.py tests/strategies/test_codeact*.py
+uv run pytest -q "$T"/test_{store,session,headless_run,agent_core,child_sessions,background_work,work_manager,work_shell,unified_agent,atom_prompt_budget,port}.py tests/test_sqlite*.py tests/strategies/test_codeact*.py
+uv run pytest -q tests/unifiedllm tests/test_event_manager.py tests/runtime/test_{image_limit_collapse,execution_namespace*}.py
 ```
 
 Scripted workers reproduced a warning after three identical reads, a pause

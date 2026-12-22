@@ -131,6 +131,28 @@ Constructors have no byte-size cap. Base64 adds about one third; video adds fram
 tokens. `size_bytes` is approximate (`None` for URLs). Text truncation leaves
 media bytes unchanged.
 
+For automatic previews, set `image_limits` on a CompletionClient or ResponsesClient
+with `media_inputs=["image"]`. The following example sets a preferred long edge and
+two hard ceilings for a single model.
+
+```python
+image_limits = {"preview_edge": 1024, "max_edge": 2048, "max_pixels": 2_000_000}
+```
+
+Pass this dictionary as `image_limits=image_limits`. Omit it to retain the original
+resolution. `Image.from_file("screenshot.png", detail="high")` bypasses the preferred
+edge while respecting both hard ceilings. Each preview is generated from the original
+inline image. It includes a note with both sizes for coordinate mapping. Remote
+references and animations pass through unchanged.
+
+On an explicit aggregate size rejection, the client can try one smaller request.
+It replaces older inline images with notices in the outgoing copy, preserving text,
+the latest user message and the originals in history. It measures the projected
+JSON body including base64, with an allowance for extra framing when the gateway
+exposes a larger wire length. A reported byte ceiling applies to later calls on
+that client, endpoint and model. If the input cannot fit, reduce the latest
+attachment or start a shorter conversation.
+
 Default CodeAct capture keeps the first **5 attachments per cell**, including
 input inspection. Later `show()` calls print a limit notice; repeated objects
 count again. Set `TruncationConfig(media_capture=MediaCaptureConfig(
