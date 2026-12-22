@@ -2317,6 +2317,16 @@ Standard Python builtins and agent instance (`self`) are available."""
         # is the cell's output, not a harness error.
         session.reset_errors()
 
+        if result.skipped_calls and (
+            isinstance(result.signal, _ReturnResultSignal) or result.explicit_return
+        ):
+            result.signal = None
+            result.error = RuntimeError(
+                f"Completion refused. Discarded async calls never ran: {', '.join(result.skipped_calls)}. "
+                "Other statements may have completed. Verify before retrying only the missing "
+                "work with await, or report incomplete work in a new cell."
+            )
+
         # Determine final status
         final_status = ResultStatus.ERROR if result.error else ResultStatus.COMPLETE
 

@@ -26,6 +26,7 @@ import ast
 import asyncio
 import builtins
 import contextvars
+import inspect
 import linecache
 import symtable
 import types
@@ -42,6 +43,42 @@ from nooa.snapshot import cut
 _INTERNAL = "_nooa_ns_"
 _SOURCE = _INTERNAL + "source"
 _DELETE = _INTERNAL + "delete"
+_DISCARD = _INTERNAL + "discard"
+
+
+class DiscardedCalls(ast.NodeTransformer):
+    """Observe only calls used as statements in the current cell, outside definitions."""
+
+    def visit_FunctionDef(self, node):
+        return node
+
+    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+
+    def visit_Expr(self, node):
+        if isinstance(node.value, ast.Call):
+            node.value = ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id=_DISCARD, ctx=ast.Load()), args=[node.value], keywords=[]
+                ),
+                node.value,
+            )
+        return node
+
+
+class CellDiscards:
+    """Keep weak references so we neither await nor retain any discarded coroutine."""
+
+    def __init__(self):
+        self.calls = []
+
+    def observe(self, value):
+        if inspect.iscoroutine(value) and inspect.getcoroutinestate(value) == inspect.CORO_CREATED:
+            self.calls.append((value.__qualname__, weakref.ref(value)))
+
+    def skipped(self):
+        return sorted({name for name, ref in self.calls if ref() is None})
+
+
 RUNTIME_NAMES = frozenset(
     {
         "self",
@@ -358,6 +395,11 @@ def compile_cell(source: str, filename: str, reserved: frozenset[str]) -> Compil
     metadata = _SourceMetadata()
     wrapper.body = [metadata.visit(statement) for statement in wrapper.body]
     _GlobalDeletes().visit(wrapper)
+    # Use a wrapper-local observer. Nested calls, later GC warnings and
+    # user-printed text cannot claim a discarded call in this cell.
+    wrapper.args.args.append(ast.arg(arg=_DISCARD))
+    discards = DiscardedCalls()
+    wrapper.body = [discards.visit(statement) for statement in wrapper.body]
     ast.fix_missing_locations(tree)
     return CompiledCell(
         compile(tree, filename, "exec", dont_inherit=True),
@@ -911,7 +953,13 @@ class ExecutionNamespace:
             self._foreground = None
             _calls.reset(token)
 
-    def cell(self, source: str, filename: str = "<experimental-cell>"):
+    def cell(
+        self,
+        source: str,
+        filename: str = "<experimental-cell>",
+        *,
+        discards: CellDiscards | None = None,
+    ):
         compiled = compile_cell(source, filename, self.reserved)
         # Publish only after successful compilation, but before execution so
         # runtime failures and retained tracebacks can still recover the source.
@@ -924,4 +972,4 @@ class ExecutionNamespace:
         self._bound_in.update(dict.fromkeys(compiled.bindings, self.epoch))
         exec(compiled.code, self.globals)
         function = self.globals.pop(compiled.wrapper_name)
-        return function()
+        return function((discards or CellDiscards()).observe)

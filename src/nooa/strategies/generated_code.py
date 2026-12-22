@@ -50,32 +50,34 @@ class GeneratedCodeValidator:
 
     def _missing_await_errors(self, tree: ast.AST, agent: Any) -> list[str]:
         async_method_names = self._collect_async_method_names(agent)
-        if not async_method_names:
-            return []
-
-        parent_map = self._build_parent_map(tree)
-
         errors: list[str] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+        for stmt in ast.walk(tree):
+            # Assigned/passed coroutines may be awaited, gathered or scheduled later.
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
                 continue
-            if not (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "self"
+            func = stmt.value.func
+            if not isinstance(func, ast.Attribute):
+                continue
+            receiver = func.value
+            if isinstance(receiver, ast.Name) and receiver.id == "self":
+                if func.attr not in async_method_names:
+                    continue
+            elif (
+                isinstance(receiver, ast.Attribute)
+                and isinstance(receiver.value, ast.Name)
+                and receiver.value.id == "self"
             ):
+                # Never run a property or a tool to discover its return type.
+                owner = inspect.getattr_static(agent, receiver.attr, None)
+                method = inspect.getattr_static(owner, func.attr, None)
+                if not inspect.iscoroutinefunction(method):
+                    continue
+            else:
                 continue
-
-            method_name = node.func.attr
-            if method_name not in async_method_names:
-                continue
-
-            if not self._is_in_await_or_comprehension(node, parent_map):
-                errors.append(
-                    f"Method `{method_name}` is async and must be called with `await`.\n"
-                    f"   Example: result = await self.{method_name}(...)"
-                )
-
+            errors.append(
+                f"Method `{func.attr}` is async and must be called with `await`.\n"
+                f"   Example: result = await {ast.unparse(func)}(...)"
+            )
         return errors
 
     def _collect_async_method_names(self, agent: Any) -> set[str]:
@@ -108,33 +110,6 @@ class GeneratedCodeValidator:
                     names.add(attr_name)
 
         return names
-
-    def _build_parent_map(self, tree: ast.AST) -> dict[ast.AST, ast.AST]:
-        parent_map: dict[ast.AST, ast.AST] = {}
-        for parent in ast.walk(tree):
-            for child in ast.iter_child_nodes(parent):
-                parent_map[child] = parent
-        return parent_map
-
-    def _is_in_await_or_comprehension(
-        self, node: ast.AST, parent_map: dict[ast.AST, ast.AST]
-    ) -> bool:
-        current = node
-        while current in parent_map:
-            parent = parent_map[current]
-
-            if isinstance(parent, ast.Await) and getattr(parent, "value", None) == current:
-                return True
-
-            # Allow common gather patterns:
-            #   tasks = [self.async_method(x) for x in items]
-            #   tasks = (self.async_method(x) for x in items)
-            if isinstance(parent, (ast.ListComp, ast.GeneratorExp)):
-                return True
-
-            current = parent
-
-        return False
 
 
 def _type_name(t: Any) -> str:

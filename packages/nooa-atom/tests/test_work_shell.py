@@ -1948,3 +1948,64 @@ async def test_multiline_tool_example(tmp_path):
         await eval(compile(code, "<example>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), env)
         assert env["r"].returncode == 0
         assert env["r"].stdout == expected
+
+
+@pytest.mark.parametrize("mode", ["missing", "alias", "return", "await", "deferred"])
+async def test_discarded_async_work_cannot_finish_a_cell(manager, mode):
+    from unittest.mock import AsyncMock
+
+    from atom_test_agents import python_cell
+    from nooa_atom.agent.agent import Files
+
+    from nooa import Agent, strategy
+    from nooa.config import CodeActConfig
+    from nooa.strategies.codeact_v2 import CodeActV2
+    from nooa.unifiedllm import FakeLLMClient
+
+    job = manager.launch(asyncio.sleep(300), name="render")
+    write = 'self.files.write_file("test.txt", "payload")'
+    get_job = 'job = self.jobs.get("render")'
+    good = f"await {write}\n{get_job}\nawait job.cancel()"
+    code = {
+        "missing": f"{write}\n{get_job}\njob.cancel()",
+        "alias": f"await {write}\n{get_job}\njob.cancel()",
+        "return": f"await {write}\n{get_job}\njob.cancel()",
+        "await": good,
+        "deferred": f"pending = {write}\n{get_job}\nawait pending\nawait job.cancel()",
+    }[mode]
+    finish = 'return "claimed"' if mode == "return" else 'return_result("claimed")'
+    repair = good if mode == "missing" else "await job.cancel()"
+    client = FakeLLMClient(
+        scripted_responses=[
+            python_cell(f'{code}\nprint("claimed success")\n{finish}', "first"),
+            python_cell(f'{repair}\nreturn_result("repaired")', "repair"),
+        ]
+    )
+
+    class Lead(Agent, llm=client):
+        files: Files
+        jobs: WorkManager
+
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Write a file and stop the render."""
+            ...
+
+    agent = Lead()
+    writer = AsyncMock()
+    agent.files = Files(writer)
+    agent.jobs = manager
+    try:
+        valid = mode in ("await", "deferred")
+        assert await agent.run() == ("claimed" if valid else "repaired")
+        writer.write_file.assert_awaited_once_with("test.txt", "payload")
+        assert job.status == "cancelled"
+        outputs = list(agent.events.query(type="PythonOutput"))
+        assert len(outputs) == (1 if valid else 2)
+        if mode in ("alias", "return"):
+            assert "claimed success" in outputs[0].stdout
+            assert "Completion refused" in outputs[0].error
+        if mode == "missing":
+            assert "await self.files.write_file" in outputs[0].error
+    finally:
+        await agent.aclose()
