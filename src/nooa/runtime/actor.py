@@ -1780,12 +1780,11 @@ class ActorRuntime:
 
             returned_value = _NO_RETURN
 
+            from nooa.runtime.async_safety import agent_async_safety_context
+            from nooa.runtime.execution_namespace import CellDiscards
+
+            discards = CellDiscards()
             try:
-                from nooa.runtime.async_safety import agent_async_safety_context
-
-                from nooa.runtime.execution_namespace import CellDiscards
-
-                discards = CellDiscards()
 
                 async def run_owned_cell():
                     # Authorize the task actually executing the cell. wait_for

@@ -46,10 +46,10 @@ _DELETE = _INTERNAL + "delete"
 _DISCARD = _INTERNAL + "discard"
 
 
-class DiscardedCalls(ast.NodeTransformer):
+class _DiscardedCalls(ast.NodeTransformer):
     """Observe only calls used as statements in the current cell, outside definitions."""
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.AST):
         return node
 
     visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
@@ -398,7 +398,7 @@ def compile_cell(source: str, filename: str, reserved: frozenset[str]) -> Compil
     # Use a wrapper-local observer. Nested calls, later GC warnings and
     # user-printed text cannot claim a discarded call in this cell.
     wrapper.args.args.append(ast.arg(arg=_DISCARD))
-    discards = DiscardedCalls()
+    discards = _DiscardedCalls()
     wrapper.body = [discards.visit(statement) for statement in wrapper.body]
     ast.fix_missing_locations(tree)
     return CompiledCell(
