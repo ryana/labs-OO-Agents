@@ -41,7 +41,7 @@ def _body(exc):
     body = getattr(exc, "body", None)
     if body is None:
         response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) in (400, 413, 422):
+        if response is not None and getattr(response, "status_code", None) in (400, 413, 422):
             try:
                 body = response.json()
             except (ValueError, AttributeError, RuntimeError):

@@ -56,6 +56,7 @@ def collect(stream, deadline: float | None):
     def expire():
         nonlocal expired
         expired = True
+        assert close is not None
         close()
 
     if deadline is not None and close and not inspect.isgenerator(stream):
