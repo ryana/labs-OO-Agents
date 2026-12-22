@@ -60,12 +60,14 @@ from nooa.unifiedllm.media_inputs import (
     validate_media_inputs,
 )
 
-from . import replay_state, response_parts
+from . import replay_state, response_parts, response_stream
 from .admission import _current_admission_controller, _run_admitted_attempt
 from .errors import EmptyContentError
 from .http_config import HttpConfig
+from .image_previews import ImageLimits, preview_images
 from .limits import REPLY_CAP_KEYS, ContextLimits
 from .reasoning import ReasoningConfig, apply_reasoning_level
+from .request_size import RequestBudget, aggregate_rejection
 from .retry import _calculate_delay, _is_retryable_error, sync_retry, with_retry
 from .retry_config import RetryConfig
 from .structured_output import (
@@ -1432,6 +1434,7 @@ class UnifiedLLM(ABC):
         reasoning_default: str | None = None,
         reasoning_level: str | None = None,
         media_inputs: list[MediaInput] | tuple[MediaInput, ...] | None = None,
+        image_limits: ImageLimits | dict[str, int] | None = None,
         context_window: int | None = None,
         **config,
     ):
@@ -1450,11 +1453,13 @@ class UnifiedLLM(ABC):
             self._reasoning_config.settings(reasoning_level)
         self.reasoning_level = reasoning_level
         self.media_inputs = validate_media_inputs(media_inputs)
+        self.image_limits = ImageLimits.model_validate(image_limits) if image_limits else None
         # Attachment occurrences the current connection rejected; reset when
         # a request goes to another model or endpoint.
         self._media_exclusions: tuple[tuple[Any, ...] | None, set[Any]] = (None, set())
         # Attachment occurrences already counted as media_unsendable.
         self._unsendable_reported: set[Any] = set()
+        self._request_limits: dict[tuple, tuple[int, int]] = {}
         self.model = model
         self.config = config
         self._context_window = context_window
@@ -1572,7 +1577,10 @@ class UnifiedLLM(ABC):
         # The retry layer reads which kinds this request really sends.
         sent = media_occurrences(messages, enabled, audio_formats)
         sent_media_kinds.set(frozenset(kind for kind, key in sent if key not in excluded))
-        return filter_media_messages(messages, enabled, excluded, audio_formats)
+        filtered = filter_media_messages(messages, enabled, excluded, audio_formats)
+        if self.image_limits and "image" in enabled:
+            return preview_images(filtered, self.image_limits)
+        return filtered
 
     def _record_unsendable_media(
         self, messages, enabled, audio_formats=INPUT_AUDIO_FORMATS
@@ -1617,6 +1625,8 @@ class UnifiedLLM(ABC):
         (``rejected_media_kinds``) nor eligible for the general fallback
         (``_media_fallback_eligible``).
         """
+        if aggregate_rejection(exc):
+            return None  # never follow a byte rejection with a generic media probe
         budget = self._media_recovery_attempts()
         if budget <= 0:
             return None
@@ -2451,6 +2461,7 @@ async def _run_async_provider_call[T](
     call: Callable[[], Coroutine[Any, Any, T]],
     *,
     request_timeout: float | None,
+    cancel_stream: bool = False,
 ) -> T:
     """Run one provider attempt, holding admission through its actual exit.
 
@@ -2465,11 +2476,15 @@ async def _run_async_provider_call[T](
     """
     admission_controller = _current_admission_controller()
     if admission_controller is None:
-        return await _await_provider_task(asyncio.create_task(call()), request_timeout)
+        return await _await_provider_task(
+            asyncio.create_task(call()), request_timeout, cancel_stream
+        )
 
     permit = await admission_controller.acquire(_record_admission_observation)
     if permit is None:
-        return await _await_provider_task(asyncio.create_task(call()), request_timeout)
+        return await _await_provider_task(
+            asyncio.create_task(call()), request_timeout, cancel_stream
+        )
 
     try:
         task = asyncio.create_task(_run_admitted_attempt(call, permit))
@@ -2477,16 +2492,23 @@ async def _run_async_provider_call[T](
         permit.release()
         raise
 
-    return await _await_provider_task(task, request_timeout)
+    return await _await_provider_task(task, request_timeout, cancel_stream)
 
 
-async def _await_provider_task[T](task: asyncio.Task[T], request_timeout: float | None) -> T:
+async def _await_provider_task[T](
+    task: asyncio.Task[T], request_timeout: float | None, cancel_stream: bool = False
+) -> T:
     """Await a shielded provider task, bounded by ``request_timeout`` if set.
 
     The deadline is armed on the task, not on this await, so it still fires
     after the caller cancels. A caller cancel raises CancelledError, even when
     it lands with the deadline.
     """
+    if cancel_stream:
+        # This attempt owns its iterator. Propagate cancellation so its
+        # finally block releases the connection before giving up the permit.
+        async with asyncio.timeout(request_timeout):
+            return await task
     task.add_done_callback(_consume_async_provider_result)
     if request_timeout is None:
         return await asyncio.shield(task)
@@ -3374,19 +3396,19 @@ class CompletionClient(UnifiedLLM):
 
             return raw_response
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                sync_retry(_make_call, config=self._endpoint_retry_config())
+                sync_retry(lambda: budget.send(_make_call), config=self._endpoint_retry_config())
                 if self.retry_config
-                else _make_call()
+                else budget.send(_make_call)
             )
 
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
             _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                effective_model, api_params["messages"], usage, tools=api_params.get("tools")
             )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
@@ -3514,19 +3536,21 @@ class CompletionClient(UnifiedLLM):
 
             return raw_response
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                await with_retry(_make_call, config=self._endpoint_retry_config())
+                await with_retry(
+                    lambda: budget.asend(_make_call), config=self._endpoint_retry_config()
+                )
                 if self.retry_config
-                else await _make_call()
+                else await budget.asend(_make_call)
             )
 
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
             _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                effective_model, api_params["messages"], usage, tools=api_params.get("tools")
             )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
@@ -3795,21 +3819,25 @@ class ResponsesClient(UnifiedLLM):
             api_params["client"] = _with_sdk_retries(api_params["client"], 0)
 
         def _make_call():
-            return cast("litellm.ResponsesAPIResponse", litellm.responses(**api_params))
+            timeout = self._http_config.request_timeout
+            deadline = None if timeout is None else time.monotonic() + timeout
+            raw = litellm.responses(**api_params)
+            return response_stream.collect(raw, deadline) if api_params.get("stream") else raw
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                sync_retry(_make_call, config=self._endpoint_retry_config())
+                sync_retry(lambda: budget.send(_make_call), config=self._endpoint_retry_config())
                 if self.retry_config
-                else _make_call()
+                else budget.send(_make_call)
             )
 
         usage = _extract_usage(raw_response)
         if usage:
             _update_token_calibration(
                 effective_model,
-                input_messages,
+                # Calibration adds the leading developer instructions separately.
+                api_params["input"][1:] if instructions else api_params["input"],
                 usage,
                 tools=api_params.get("tools"),
                 instructions=_calibration_instructions(api_params, instructions),
@@ -3893,26 +3921,31 @@ class ResponsesClient(UnifiedLLM):
 
         async def _make_call():
             async def call_provider():
-                return cast("litellm.ResponsesAPIResponse", await litellm.aresponses(**api_params))
+                raw = await litellm.aresponses(**api_params)
+                return await response_stream.acollect(raw) if api_params.get("stream") else raw
 
             return await _run_async_provider_call(
                 call_provider,
+                cancel_stream=bool(api_params.get("stream")),
                 request_timeout=self._http_config.request_timeout,
             )
 
-        # Track LLM call for debugging (visible via SIGUSR2 if nooa debug handler installed)
+        budget = RequestBudget(api_params, self._request_limits)
         with _track_llm_call(model=effective_model, endpoint=self.config.get("api_base")):
             raw_response = (
-                await with_retry(_make_call, config=self._endpoint_retry_config())
+                await with_retry(
+                    lambda: budget.asend(_make_call), config=self._endpoint_retry_config()
+                )
                 if self.retry_config
-                else await _make_call()
+                else await budget.asend(_make_call)
             )
 
         usage = _extract_usage(raw_response)
         if usage:
             _update_token_calibration(
                 effective_model,
-                input_messages,
+                # Calibration adds the leading developer instructions separately.
+                api_params["input"][1:] if instructions else api_params["input"],
                 usage,
                 tools=api_params.get("tools"),
                 instructions=_calibration_instructions(api_params, instructions),
@@ -3947,9 +3980,8 @@ class ResponsesClient(UnifiedLLM):
             finish_reason=_map_responses_finish_reason(raw_response),
             provider_finish_reason=_raw_responses_finish_reason(raw_response),
         )
-        if response.refused:
-            # A refusal is not JSON: return it so callers see the refusal
-            # instead of a structured-output parse error.
+        if response.refused or response.finish_reason in ("error", "length"):
+            # Preserve provider errors and incomplete output through structured calls.
             return response
         if response.tool_calls:
             response.finish_reason = _finish_reason_for_tool_calls(response.finish_reason)

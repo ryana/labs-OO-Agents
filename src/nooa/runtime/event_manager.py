@@ -650,6 +650,43 @@ class EventManager:
 
     # === Archive Operations ===
 
+    def _whole_tool_turns(self, selected: list[str]) -> list[str]:
+        """Expand across boundary cuts, never across unrelated active work."""
+        from nooa.context_blocks.events import ToolCallEvent
+        from nooa.events import PythonOutput
+        from nooa.llm_types import LLMResponse
+
+        tags = self._backend.active_tags()
+        groups: dict[str, list[str]] = defaultdict(list)
+        # Providers may reuse a call ID in a later response. An output
+        # belongs to the most recent execution, not every turn with that ID.
+        executions: dict[str, str | None] = {}
+        for tag in tags:
+            event = self[tag]
+            if isinstance(event, LLMResponse) and event.replay_tool_calls:
+                groups[event.id].append(tag)
+            elif isinstance(event, ToolCallEvent):
+                executions[event.tool_call_id] = event.llm_response_id
+                if event.llm_response_id:
+                    groups[event.llm_response_id].append(tag)
+            elif isinstance(event, PythonOutput):
+                if response_id := executions.get(event.tool_call_id):
+                    groups[response_id].append(tag)
+
+        included = set(selected)
+        for group in groups.values():
+            if not included.isdisjoint(group):
+                included.update(group)
+        if len(included) == len(selected):
+            return selected
+        expanded = [tag for tag in tags if tag in included]
+        if tags.index(expanded[-1]) - tags.index(expanded[0]) + 1 != len(expanded):
+            raise ValueError(
+                "Cannot collapse part of a tool turn across unrelated interleaved events. "
+                f"Select the entire range {expanded[0]}..{expanded[-1]} explicitly."
+            )
+        return expanded
+
     def collapse(self, start_tag: str, end_tag: str, summary_text: str | None = None) -> str:
         """Archive a range of events and create a Summary marker.
 
@@ -673,6 +710,20 @@ class EventManager:
         Returns:
             The tag of the created or reused Summary (e.g., "2..40").
         """
+        return self._collapse(start_tag, end_tag, summary_text, whole_turns=True)
+
+    def replace_media_with_text(self, tag: str, text: str) -> str:
+        """Substitute a single image-bearing output, preserving its tool receipt and siblings."""
+        from nooa.events import PythonOutput, Task
+
+        event = self[tag]
+        if not isinstance(event, (PythonOutput, Task)) or not event.images:
+            raise ValueError("Expected an image-bearing task or Python output")
+        return self._collapse(tag, tag, text, whole_turns=False)
+
+    def _collapse(
+        self, start_tag: str, end_tag: str, summary_text: str | None, *, whole_turns: bool
+    ) -> str:
         # Parse tag numbers for range calculation
         start_num = self._parse_tag_start(start_tag)
         end_num = self._parse_tag_end(end_tag)
@@ -688,6 +739,9 @@ class EventManager:
 
         if not tags_to_collapse:
             raise ValueError(f"No active events in range '{start_tag}'..'{end_tag}'")
+
+        if whole_turns:
+            tags_to_collapse = self._whole_tool_turns(tags_to_collapse)
 
         # Uniform provenance includes nested summaries without traversing archives.
         source_call_ids: set[str] = set()

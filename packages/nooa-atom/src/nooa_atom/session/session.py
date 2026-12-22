@@ -1032,7 +1032,9 @@ class Session:
             self._settle(event)
         except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Session %s: turn bookkeeping failed", self.id)
-            self._fail_turn(exc)
+            # Recording TurnEnded may fail for the same reason as the response
+            # write. Preserve the exception that actually ended the turn.
+            self._fail_turn(event.error if event.error is not None else exc)
 
     def _on_loop_ended(self, event: TurnLoopEnded) -> None:
         """The loop cannot wait for input: fail every open outcome and close the session."""

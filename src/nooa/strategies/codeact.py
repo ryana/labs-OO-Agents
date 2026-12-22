@@ -23,6 +23,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import types
 import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -103,6 +104,7 @@ from nooa.unifiedllm import (
     Tool,
     ToolCall,
 )
+from nooa.unifiedllm.retry import is_permanent_rejection
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import CodeActConfig
@@ -744,6 +746,12 @@ class CodeActStrategy(CompositeStrategy):
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
 
+    async def _generate_iteration(
+        self, runtime: RuntimeServices, **params: Any
+    ) -> tuple[Any, str] | _ToolCallsResult:
+        """Allow a strategy to finish an iteration without dispatching any tools."""
+        return await runtime.generate(**params)
+
     def _build_sampling_kwargs(self) -> dict[str, Any]:
         """Build sampling kwargs for llm calls, excluding None values."""
         return build_sampling_kwargs(self.config)
@@ -1227,11 +1235,18 @@ Standard Python builtins and agent instance (`self`) are available."""
                 try:
                     # generate() rebuilds the conversation from event_manager each call,
                     # so events added in prior iterations change what the LLM sees.
-                    response, event_id = await runtime.generate(
+                    generated = await self._generate_iteration(
+                        runtime,
                         tools=tools,
                         tool_choice=tool_choice,
                         **self._build_sampling_kwargs(),
                     )
+                    if isinstance(generated, _ToolCallsResult):
+                        turn_state.success = True
+                        turn_state.is_final = True
+                        write_back_session_locals(call)
+                        return generated.final_value
+                    response, event_id = generated
                 except TERMINAL_LLM_ERRORS:
                     # Admission rejections (including queue overflow) are
                     # application policy decisions, not provider faults that
@@ -1240,16 +1255,19 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # The call ends here, so keep what its cells changed.
                     write_back_session_locals(call)
                     raise
-                except ContextAssemblyError:
-                    # Assembly is deterministic local code; retrying repeats the failure.
+                except (ContextAssemblyError, sqlite3.DatabaseError):
+                    # A failed response save is local too. Never resubmit the model
+                    # request or mask the original error with another failed write.
                     turn_state.is_final = True
                     raise
 
                 except Exception as e:
-                    # LLM API errors (rate limits, connection errors, timeouts, etc.)
-                    # Note: unifiedllm already has retry logic with exponential backoff
-                    # for 429, 500, 502, 503, 504 errors. This handles cases where
-                    # all retries are exhausted or the error is not retryable.
+                    # Any applicable client and runtime recoveries have run.
+                    # Adding an Error event cannot fix a permanent rejection.
+                    if is_permanent_rejection(e):
+                        turn_state.is_final = True
+                        write_back_session_locals(call)
+                        raise
                     # Only consecutive failures count: a transient endpoint error
                     # followed by a successful call must not eat into the budget
                     # for the rest of a long turn.
@@ -2301,6 +2319,16 @@ Standard Python builtins and agent instance (`self`) are available."""
         # far apart in a long run must not end it. An error raised by the code
         # is the cell's output, not a harness error.
         session.reset_errors()
+
+        if result.skipped_calls and (
+            isinstance(result.signal, _ReturnResultSignal) or result.explicit_return
+        ):
+            result.signal = None
+            result.error = RuntimeError(
+                f"Completion refused. Discarded async calls never ran: {', '.join(result.skipped_calls)}. "
+                "Other statements may have completed. Verify before retrying only the missing "
+                "work with await, or report incomplete work in a new cell."
+            )
 
         # Determine final status
         final_status = ResultStatus.ERROR if result.error else ResultStatus.COMPLETE

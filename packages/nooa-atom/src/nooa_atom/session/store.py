@@ -542,7 +542,16 @@ class SessionHandle:
         if self._closed:
             return
         self._closed = True
-        self._storage.close()
+        try:
+            if self._storage.path is None:
+                self._storage.export_database(self.path)
+        except Exception as exc:
+            # Session.close logs cleanup failures and continues closing the tree.
+            # Let the headless owner surface an incomplete archive afterwards.
+            self._store._export_errors.append(exc)
+            raise
+        finally:
+            self._storage.close()
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -570,8 +579,17 @@ class SessionStore:
     :class:`SessionHandle` for writes.
     """
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, private_live: bool = False) -> None:
         self.root = Path(root)
+        # Headless opt-in. New sessions become discoverable only after close.
+        # Reopening an archived session always uses the ordinary durable backend.
+        self._private_live = private_live
+        self._export_errors: list[Exception] = []
+
+    def check_exports(self) -> None:
+        """Surface a failed private-session export after closing the tree."""
+        if self._export_errors:
+            raise RuntimeError("Failed to archive private session") from self._export_errors[0]
 
     @property
     def workspace(self) -> Path | None:
@@ -611,7 +629,11 @@ class SessionStore:
             raise FileExistsError(f"Session {session_id!r} already exists")
 
         offset = datetime.now().astimezone().utcoffset()
-        storage = _open_session_storage(path, must_exist=False)
+        storage = (
+            SQLiteStorageManager(":memory:", check_same_thread=False)
+            if self._private_live
+            else _open_session_storage(path, must_exist=False)
+        )
         events = EventManager(backend=storage.event_backend)
         for event_type in SESSION_EVENT_TYPES:
             events.register_event_type(event_type)

@@ -1383,3 +1383,70 @@ async def test_max_result_retries_counts_retries_after_the_first(invalid, succee
                 await agent.answer()
     finally:
         await agent.aclose()
+
+
+@pytest.mark.parametrize("status", [400, 401, 413, 429, 503])
+async def test_endpoint_rejections_cross_both_retry_layers(monkeypatch, status):
+    import httpx
+    import litellm
+    from litellm.types.utils import ModelResponse
+
+    from nooa.unifiedllm import CompletionClient, RetryConfig
+
+    calls = []
+    response = httpx.Response(status, request=httpx.Request("POST", "https://example.invalid"))
+    exc = httpx.HTTPStatusError(
+        "unsupported parameter", request=response.request, response=response
+    )
+
+    async def gateway(**params):
+        calls.append(params)
+        if status < 429 or len(calls) == 1:
+            raise exc
+        return ModelResponse(
+            choices=[
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "id": "abc",
+                                "function": {
+                                    "name": "python_cell",
+                                    "arguments": json.dumps({"code": "return_result('done')"}),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ]
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", gateway)
+    client = CompletionClient(
+        model="openai/test",
+        api_key="test",
+        retry_config=RetryConfig(base_delay=0, rate_limit_base_delay=0),
+    )
+
+    class Lead(Agent, llm=client):
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None, max_retries=3)))
+        async def run(self) -> str:
+            """Run."""
+            ...
+
+    agent = Lead()
+    try:
+        if status in (429, 503):
+            assert await agent.run() == "done"
+            assert len(calls) == 2
+        else:
+            with pytest.raises(httpx.HTTPStatusError) as raised:
+                await agent.run()
+            assert raised.value is exc
+            assert len(calls) == 1
+    finally:
+        await agent.aclose()
+        await client.aclose()

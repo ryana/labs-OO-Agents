@@ -45,9 +45,11 @@ from nooa_atom.skills.manager import SkillManager, call_form
 from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 
 with hidden:
+    import asyncio
     import contextvars
     import inspect
     import re
+    import sqlite3
     import sys
     import time
     import types
@@ -55,17 +57,19 @@ with hidden:
     from nooa import no_trace
     from nooa.config import CodeActConfig, PredictConfig, TruncationConfig
     from nooa.config.truncation_config import CaptureConfig, FormatConfig
+    from nooa.events import Feedback
     from nooa.interactive import InteractiveAgent, require_task_result
     from nooa.runtime.capture_scope import CaptureScope
     from nooa.runtime.channels import ChannelReader
     from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
     from nooa.storage.markers import nosnapshot
-    from nooa.strategies.codeact import current_cell_tag
+    from nooa.strategies.codeact import _ToolCallsResult, current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
     from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
+    from nooa.unifiedllm import TERMINAL_LLM_ERRORS
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
     from nooa_atom.agent.conditions import PERSON_NAMES
@@ -76,8 +80,10 @@ with hidden:
     )
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
+    from nooa_atom.agent.read_guard import ReadGuard, current_guard, read_probe
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
+    from nooa_atom.agent.worker_budget import WorkerBudget, WorkerLimits
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -289,8 +295,24 @@ class AtomCodeAct(CodeActV2):
             # finishes with a TaskResult, so return_result validates against
             # that union and the strategy's hints name it.
             call.return_type = contract.return_type
+        worker = contract is not None and runtime.agent._turn_policy == "child"
+        tokens.append((current_guard, current_guard.set(ReadGuard() if worker else None)))
+        limits = getattr(runtime.agent, "_worker_limits", None) if worker else None
         try:
-            result = await super().execute(runtime, call)
+            if limits is None:
+                result = await super().execute(runtime, call)
+            else:
+                budget = runtime.agent._budget = WorkerBudget(limits)
+                deadline = asyncio.timeout(limits.seconds)
+                try:
+                    async with deadline:
+                        result = await super().execute(runtime, call)
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    result = budget._result("time limit expired")
+                finally:
+                    runtime.agent._budget = None
         finally:
             for var, token in reversed(tokens):
                 var.reset(token)
@@ -303,6 +325,95 @@ class AtomCodeAct(CodeActV2):
         ):
             runtime.agent._reflection_candidate = (result, call.id, call.task_tag)
         return result
+
+    async def _generate_iteration(self, runtime: Any, **params: Any) -> Any:
+        budget = getattr(runtime.agent, "_budget", None) if current_guard.get() else None
+        if budget is None:
+            return await super()._generate_iteration(runtime, **params)
+        reminder, reason = budget._begin(params)
+        runtime.event_manager.add(Feedback(content=reminder))
+        if reason:
+            params.pop("tools", None)
+            params.pop("tool_choice", None)
+        try:
+            response, tag = await runtime.generate(**params)
+        except (*TERMINAL_LLM_ERRORS, sqlite3.DatabaseError):
+            raise
+        except Exception:
+            if not reason:
+                raise
+            return _ToolCallsResult(True, budget._result(reason + ", report failed"))
+        budget._charge(response, params)
+        if reason:
+            # No dispatch, even if a provider ignores the absence of tools.
+            text = response.content.strip() if not response.tool_calls else ""
+            complete = text.startswith("COMPLETE:") and response.finish_reason == "stop"
+            return _ToolCallsResult(True, budget._result(reason, text, complete=complete))
+        if budget.remaining_output_tokens == 0:
+            return _ToolCallsResult(True, budget._result("output token limit"))
+        return response, tag
+
+    async def _process_guarded_tool_call(
+        self,
+        tool_call: Any,
+        runtime: Any,
+        builtins: dict[str, Any],
+        session: Any,
+        call: Any,
+        return_type: Any,
+        llm_response_id: str | None,
+    ) -> _ToolCallsResult | None:
+        guard = current_guard.get()
+        if guard is None:
+            return await super()._process_guarded_tool_call(
+                tool_call, runtime, builtins, session, call, return_type, llm_response_id
+            )
+        action, args = self._loop_guard_action(tool_call)
+        code = args.get("code") if isinstance(args, dict) else None
+        if not isinstance(code, str):
+            code = ""
+        budget = getattr(runtime.agent, "_budget", None)
+        # Skip the history lookup on ordinary, unbudgeted work.
+        capture = budget is not None or read_probe(code)
+        start = len(runtime.event_manager.keys()) if capture else 0
+        result = await super()._process_guarded_tool_call(
+            tool_call, runtime, builtins, session, call, return_type, llm_response_id
+        )
+        if not capture or (result and result.completed):
+            guard.reset()
+            return result
+        failed, output = self._tool_call_outcome(runtime, tool_call.id, start)
+        if budget and output.strip():
+            budget._progress = output[:1000]
+        count = guard.observe(code, output, failed)
+        if count < 3:
+            return result
+        message = (
+            f"Same read returned unchanged output {count} times: {code[:240]}. "
+            "What do you expect to change? Wait for a job with "
+            "await self.jobs.wait_any(timeout=30) or use await asyncio.sleep(10) "
+            "before checking again."
+        )
+        self._record_loop_guard(
+            runtime,
+            message,
+            kind="nudged" if count == 3 else "stopped",
+            tool_call=tool_call,
+            repeats=count,
+            action=action,
+            window=4,
+        )
+        if count == 3:
+            return result
+        return _ToolCallsResult(
+            completed=True,
+            final_value=TaskResult(
+                solution_description="Paused after repeated reads. Work is incomplete.",
+                evidence=output[:500],
+                how_to_verify="Check the dependency and resume or redirect.",
+                report=f"Paused worker. {message} Send new instructions or relaunch when ready.",
+            ),
+        )
 
     def _extract_module_context(
         self, agent_module: types.ModuleType, agent: Any | None = None
@@ -401,6 +512,16 @@ class AtomCodeAct(CodeActV2):
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
         tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        tool.description += """
+
+For multiline code in the task environment, keep the program separate from the shell command. Use Shell.run with stdin instead of embedding a heredoc or python -c in another string. Use the same pattern with bash -s for shell scripts. For example:
+sh = Shell()
+source = r'''from pathlib import Path
+for path in Path(".").glob("*.py"):
+    print(path.name)
+'''
+r = await sh.run("python3 -", stdin=source)
+print(r.stdout, r.stderr)"""
         return tool
 
 
@@ -662,14 +783,20 @@ _WORK_EXAMPLES: Annotated[str, hidden] = """\
 # Work: self.jobs is for background work.
 sh = Shell()  # make one; bash starts on first use
 r = await sh.run("cd src && make")  # wait for it
+# r.stdout is a text preview. Use r.read_stdout_bytes() for complete data.
+# For local images use show(Image.from_file("frame.png")) to skip Base64.
 job = self.jobs.launch(sh.run("make"), name="build", progress=Throttle(seconds=5))  # background
 job.set_progress(None)  # quiet again
 self.jobs.after(600, lambda: "Check the training loss.")  # done value: the reminder
-self.jobs.every(60, self.check_status, name="poll")  # items: each return value
+# Await one job directly. To continue in this cell on any update:
+event = await self.jobs.wait_any(timeout=120)  # JobEvent or None on timeout/idle
+# Avoid polling status, files or processes in short loops.
 self.jobs.launch(sh.run("pytest -q"), name="tests")
 job = self.jobs.launch(Shell(), name="sh")
 r = await job.send("make")
 done = await Subagent("fix parser").run(todo)  # one-shot -> TaskResult
+# For a short job, set max_iterations, max_output_tokens_total or timeout_seconds.
+# Limits include the final report. Check for a partial result.
 rev = self.jobs.launch(Subagent("review"), name="review")  # kept child
 req = rev.send(todo)
 await rev.message("also check the docs")  # note, even mid-turn
@@ -751,6 +878,14 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
 
     # The role the host gave this agent (``nooa_atom.agent.roles``): the policy its
     # handle() turns enforce and the instructions of the ``role`` block.
+    _worker_limits: Annotated[WorkerLimits | None, hidden, nosnapshot] = None
+    _budget: Annotated[WorkerBudget | None, hidden, nosnapshot] = None
+
+    @property
+    def budget(self) -> WorkerBudget | None:
+        """Remaining iterations, output tokens and seconds for this delegated turn."""
+        return self._budget
+
     _turn_policy: Annotated[str, hidden, nosnapshot]
     _role_instructions: Annotated[str | None, hidden, nosnapshot]
     _namespace_lifetime: Annotated[str, hidden, nosnapshot]

@@ -745,6 +745,7 @@ class ExecutionResult(BaseModel):
     explicit_return: bool = Field(
         default=False, description="True only for explicit `return x` statements"
     )
+    skipped_calls: list[str] = Field(default_factory=list, exclude=True)
     captured_locals: dict[str, Any] = Field(
         default_factory=dict,
         description=(

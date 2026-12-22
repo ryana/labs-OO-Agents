@@ -1041,14 +1041,20 @@ def _child_prompt(
     kept: bool,
 ) -> str:
     """A child's first message: its path and its parent's, what kind of child it is, the task and the brief."""
-    task = f", working on Todo {todo.id}: {todo.title}" if todo is not None else ""
+    task = f" Work on Todo {todo.id}: {todo.title}." if todo is not None else ""
     kind = (
         "You can ask your parent questions and may get follow-ups."
         if kept
-        else "One-shot task: you can't ask questions; decide, and state your assumptions in "
+        else "This is a one-shot task. You cannot ask questions. State your assumptions in "
         "the report."
     )
-    lines = [f"You are {path}, a child of {parent_path}{task}. {kind}", ""]
+    lines = [
+        f"You are worker {path.rsplit('/', 1)[-1]}. Your parent is {parent_path.rsplit('/', 1)[-1]}. "
+        f"You own the assignment below.{task} {kind}",
+        f"Your job ID {path} refers to you. Your parent has ID {parent_path}. "
+        "Use the current workspace unless instructed otherwise. Never interpret job IDs as paths.",
+        "",
+    ]
     lines.append(_todo_prompt(todo) if todo is not None else str(prompt))
     if brief:
         lines += ["", "Brief:", str(brief)]

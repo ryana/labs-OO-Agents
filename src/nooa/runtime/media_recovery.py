@@ -251,7 +251,7 @@ class ImageLimitRecovery:
                 f'show(Image.from_url(self.events["{tag}"].images[0]["image_url"]["url"]))]'
             )
             try:
-                em.collapse(tag, tag, summary_text=summary_text)
+                em.replace_media_with_text(tag, summary_text)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("image-limit collapse failed for %s: %s", tag, exc)
                 continue

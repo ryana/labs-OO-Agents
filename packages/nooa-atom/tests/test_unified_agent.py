@@ -102,7 +102,7 @@ async def test_one_shot_subagent_returns_its_task_result_and_notes_are_job_items
     assert await asyncio.wait_for(root.prompt("fix it"), TIMEOUT) == Done(explanation="REPORT-1")
     await _settle(root)
     assert "CHILD-PROMPT: fix it" in _prompt(models, "fix")
-    assert "One-shot task" in _prompt(models, "fix")
+    assert "one-shot task" in _prompt(models, "fix")
     assert len(models.llms[None].calls) == 2  # the note's turn ran
     for name in (None, "fix"):
         call = models.llms[name].calls[0]
@@ -513,6 +513,8 @@ async def test_first_call_offers_one_work_vocabulary(
         "class Question",
         "class Files",
         "stdout_path",
+        "r.read_stdout_bytes()",
+        'show(Image.from_file("frame.png"))',
         'notification["jobs"]',
         "<status ",
         ROLE_INSTRUCTIONS[MODES[method]],
@@ -1360,3 +1362,156 @@ async def test_a_module_not_found_error_points_at_the_task_python_and_is_counted
     [attrs] = [a for a in flushed if "harness.atom.module_not_found_hint.count" in a]
     assert attrs["harness.atom.module_not_found_hint.count"] == 1
     assert attrs["harness.atom.module_not_found_hint.modules"] == ["no_such_task_pkg_xyz"]
+
+
+async def test_unchanged_worker_reads_pause_and_report_once(registry, options, models):
+    models.scripts[None] = [
+        cell(
+            "job = self.jobs.launch(Subagent().run('read'), name='probe')\n"
+            "return_result(Done(explanation=(await job).report))"
+        )
+    ]
+    (options.workspace / "log").write_text("line\n")
+    models.scripts["probe"] = [
+        cell("print((await Shell().run('wc -l log')).stdout)") for _ in range(4)
+    ]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("check"), TIMEOUT)
+    assert "Paused worker" in result.explanation
+    assert "4 times" in result.explanation and "wc -l log" in result.explanation
+    assert "What do you expect to change?" in _prompt(models, "probe", 3)
+    assert "What do you expect to change?" not in _prompt(models, "probe", 2)
+    assert len(models.llms["probe"].calls) == 4
+    assert len(models.llms[None].calls) == 1
+
+
+def test_read_guard_resets_and_excludes_side_effects():
+    from nooa_atom.agent.read_guard import ReadGuard
+
+    first, second = ReadGuard(), ReadGuard()
+    read = "r = await sh.run('tail -n 5 log')\nprint(r.stdout)"
+    assert [first.observe(read, "a", False) for _ in range(3)] == [1, 2, 3]
+    assert second.observe(read, "a", False) == 1
+    assert first.observe(read, "b", False) == 1
+    assert first.observe("print(open('log').read())", "b", False) == 1
+    assert first.observe(read, "b", True) == 0
+    for code in (
+        "await asyncio.sleep(10)",
+        "await sh.run('cat log > copy')",
+        "open('log', 'w').write('a')",
+        "print(open('log', 'w').read())",
+        "await sh.run('wc log; touch file')",
+        "print(open('log').read()); save()",
+    ):
+        assert first.observe(code, "a", False) == 0
+        assert first.observe(read, "a", False) == 1
+
+
+def _budget_parent(limits):
+    return cell(
+        f"job = self.jobs.launch(Subagent({limits}).run('check'), name='limited')\n"
+        "return_result(Done(explanation=(await job).report))"
+    )
+
+
+async def test_budget_ten_requests_including_final_report(registry, options, models):
+    from nooa.unifiedllm import LLMResponse
+
+    models.scripts[None] = [_budget_parent("max_iterations=10")]
+    models.scripts["limited"] = [
+        cell(f"assert self.budget.remaining_iterations == {n}\nprint({n})")
+        for n in range(10, 1, -1)
+    ] + [LLMResponse(content="Found the bug. Fix unverified.", finish_reason="stop")]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    assert "Partial result (iteration limit)" in result.explanation
+    assert "Fix unverified" in result.explanation
+    calls = models.llms["limited"].calls
+    assert len(calls) == 10
+    for i in range(10):
+        assert f"Iteration {i + 1} of 10" in _prompt(models, "limited", i)
+    assert "Last chance to use tools" in _prompt(models, "limited", 8)
+    assert "Report now" in _prompt(models, "limited", 9)
+    assert calls[8].tools and not calls[9].tools
+
+
+@pytest.mark.parametrize(
+    "limits", ["max_iterations=1", "timeout_seconds=12", "max_output_tokens_total=500"]
+)
+async def test_report_only_cannot_run_code(registry, options, models, limits):
+    path = options.workspace / "forbidden"
+    models.scripts[None] = [_budget_parent(limits)]
+    models.scripts["limited"] = [cell(f"open({str(path)!r}, 'w').close()")]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    assert "Partial result" in result.explanation
+    assert not path.exists()
+    assert len(models.llms["limited"].calls) == 1
+    assert not models.llms["limited"].calls[0].tools
+
+
+async def test_token_budget_reserves_a_report(registry, options, models):
+    from nooa.unifiedllm import LLMResponse, LLMUsage
+
+    models.scripts[None] = [_budget_parent("max_output_tokens_total=1000")]
+    models.scripts["limited"] = [
+        cell(
+            "assert self.budget.remaining_output_tokens == 800", usage=LLMUsage(output_tokens=200)
+        ),
+        cell(
+            "assert self.budget.remaining_output_tokens == 512", usage=LLMUsage(output_tokens=288)
+        ),
+        LLMResponse(content="COMPLETE: Verified.", finish_reason="stop"),
+    ]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    assert "Final report (output token limit)" in result.explanation
+    calls = models.llms["limited"].calls
+    assert [c.kwargs["max_tokens"] for c in calls] == [488, 288, 512]
+    assert "512 output tokens left" in _prompt(models, "limited", 2)
+
+
+async def test_worker_can_finish_before_budget(registry, options, models):
+    models.scripts[None] = [_budget_parent("max_iterations=10")]
+    models.scripts["limited"] = [task_done(report="EARLY")]
+    root = await registry.create(options)
+    assert await asyncio.wait_for(root.prompt("go"), TIMEOUT) == Done(explanation="EARLY")
+
+
+async def test_failed_report_preserves_progress(registry, options, models):
+    models.scripts[None] = [_budget_parent("max_iterations=2")]
+    models.scripts["limited"] = [cell("print('found a problem')")]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    assert "iteration limit, report failed" in result.explanation
+    assert "found a problem" in result.explanation
+
+
+async def test_worker_deadline_stops_an_await(registry, options, models, monkeypatch):
+    from nooa_atom.agent import worker_budget
+
+    monkeypatch.setattr(worker_budget, "REPORT_SECONDS", 0)
+    models.scripts[None] = [_budget_parent("timeout_seconds=2")]
+    models.scripts["limited"] = [cell("await asyncio.sleep(60)")]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), 15)
+    assert "Partial result (time limit expired)" in result.explanation
+    assert len(models.llms["limited"].calls) == 1
+
+
+async def test_lead_waits_for_a_budgeted_report_in_cell(registry, options, models):
+    from nooa.unifiedllm import LLMResponse
+
+    models.scripts[None] = [
+        cell(
+            "self.jobs.launch(Subagent(max_iterations=1).run('check'), name='limited')\n"
+            "event = await self.jobs.wait_any(timeout=10)\n"
+            "return_result(Done(explanation=event.value.report))"
+        )
+    ]
+    models.scripts["limited"] = [LLMResponse(content="COMPLETE: Reviewed.", finish_reason="stop")]
+    root = await registry.create(options)
+    result = await asyncio.wait_for(root.prompt("go"), TIMEOUT)
+    assert "Reviewed." in result.explanation
+    assert "max_output_tokens_total" in _prompt(models, None)
+    assert len(models.llms[None].calls) == 1

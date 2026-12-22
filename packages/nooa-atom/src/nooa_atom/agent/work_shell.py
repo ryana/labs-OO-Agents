@@ -79,7 +79,7 @@ from nooa.agentdoc import spec
 from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
-from nooa.snapshot import Text, TextStream, cut, render_output, render_python
+from nooa.snapshot import Overflow, Text, TextStream, cut, render_output, render_python
 from nooa.tools import BashSession, process_tree
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
@@ -165,6 +165,9 @@ class CommandResult:
     ``stdout``/``stderr``: whole up to 1 MiB, else head+tail around a
     ``[... N bytes omitted; ...]`` line; ``*_path``: that file (to 64 MiB),
     kept until the session closes (outside one: its Shell) or evicted.
+    ``stdout_size`` counts bytes captured so far. ``stdout_truncated`` means
+    the text preview omitted bytes. Use ``read_stdout_bytes()`` for data,
+    even for short output, since decoding can replace invalid UTF-8.
     """
 
     returncode: int
@@ -176,6 +179,32 @@ class CommandResult:
     cwd: str
     stdout_path: str | None = None
     stderr_path: str | None = None
+    stdout_size: int | None = None
+    stdout_truncated: bool = False
+
+    def __post_init__(self) -> None:
+        # Keep raw output out of dataclass fields, repr and job notifications.
+        self._stdout_source: bytes | str | Overflow | None = None
+
+    def read_stdout_bytes(self) -> bytes:
+        """Read complete stdout or raise OSError if unfinished, capped or unavailable."""
+        source = self._stdout_source
+        if isinstance(source, bytes):
+            return source
+        if isinstance(source, str):
+            return source.encode("utf-8")
+        if source is None:
+            raise OSError("Complete stdout unavailable: capture unfinished or output not retained")
+        if source.cut:
+            raise OSError(f"Only {source.kept} of {source.total} stdout bytes were retained")
+        with open(source.path, "rb") as stream:
+            data = stream.read(source.total + 1)
+        if len(data) != source.total:
+            raise OSError("The retained stdout file changed size")
+        return data
+
+    def _job_repr_detail(self) -> str:
+        return f"exit={self.returncode}" + (", timed_out=True" if self.timed_out else "")
 
 
 class _Capture:
@@ -199,6 +228,7 @@ class _Capture:
         # written: it names no file, so a file the stream opens later is
         # deleted on close (else it would hold a slot in the shared folder).
         self.unnamed = False
+        self.eof = False
 
     def feed(self, chunk: bytes) -> None:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
@@ -212,6 +242,7 @@ class _Capture:
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
+            self.eof = True
             if release_at_eof is not None:
                 release_at_eof()
             if self.progress is not None:
@@ -298,9 +329,28 @@ def _captures(folder: OverflowDir | None, limit: int) -> tuple[_Capture, _Captur
 def _result(
     code: int, timed_out: bool, out: _Capture, err: _Capture, cwd: str, *, final: tuple[bool, bool]
 ) -> CommandResult:
-    stdout, stdout_path = _summary(out.text(final=final[0]))
+    snapshot = out.text(final=final[0])
+    stdout, stdout_path = _summary(snapshot)
     stderr, stderr_path = _summary(err.text(final=final[1]))
-    return CommandResult(code, timed_out, stdout, stderr, cwd, stdout_path, stderr_path)
+    result = CommandResult(
+        code,
+        timed_out,
+        stdout,
+        stderr,
+        cwd,
+        stdout_path,
+        stderr_path,
+        stdout_size=snapshot.length,
+        stdout_truncated=not snapshot.complete,
+    )
+    if final[0] and out.eof and not timed_out:
+        if snapshot.complete:
+            # A complete UTF-8 preview round-trips unless decoding may have
+            # introduced replacement characters. Only then keep the raw bytes.
+            result._stdout_source = snapshot.head if "\ufffd" in stdout else stdout
+        else:
+            result._stdout_source = snapshot.full
+    return result
 
 
 def _close_fds(fds: set[int]) -> None:

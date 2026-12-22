@@ -1780,15 +1780,20 @@ class ActorRuntime:
 
             returned_value = _NO_RETURN
 
+            from nooa.runtime.async_safety import agent_async_safety_context
+            from nooa.runtime.execution_namespace import CellDiscards
+
+            discards = CellDiscards()
             try:
-                from nooa.runtime.async_safety import agent_async_safety_context
 
                 async def run_owned_cell():
                     # Authorize the task actually executing the cell. wait_for
                     # may use this same task (e.g. positive timeouts on 3.13),
                     # so completion also checks the actual generation identity.
                     with execution_namespace.executing_cell(), agent_async_safety_context():
-                        return await execution_namespace.cell(code, cell_filename)
+                        return await execution_namespace.cell(
+                            code, cell_filename, discards=discards
+                        )
 
                 if timeout is None:
                     result_value = await run_owned_cell()
@@ -1813,6 +1818,7 @@ class ActorRuntime:
                     defined_methods=defined_methods,
                     returned_value=returned_value,
                     explicit_return=has_explicit_return,
+                    skipped_calls=discards.skipped(),
                 )
                 return result
 
@@ -1821,6 +1827,7 @@ class ActorRuntime:
                     **_frozen_output(),
                     error=None,  # NOT an error
                     signal=sig,  # Store signal separately
+                    skipped_calls=discards.skipped(),
                     defined_methods={},
                     returned_value=_NO_RETURN,
                     explicit_return=False,
